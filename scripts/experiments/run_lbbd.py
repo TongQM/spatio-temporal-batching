@@ -123,27 +123,33 @@ def run_lbbd_experiment(bg_geodata, probability_dict, config):
     start_time = time.time()
     
     try:
-        best_partition, best_cost, history = partition.benders_decomposition(
+        # benders_decomposition returns a result dict (no max_cuts parameter —
+        # cut management is internal to the implementation)
+        lbbd_result = partition.benders_decomposition(
             max_iterations=config['max_iterations'],
             tolerance=config['tolerance'],
-            max_cuts=config['max_cuts'],
             verbose=config['verbose']
         )
-        
+
         end_time = time.time()
         runtime = end_time - start_time
-        
+
+        best_cost = lbbd_result['best_cost']
+        history = lbbd_result['history']
+
         logging.info(f"LBBD completed in {runtime:.2f} seconds")
         logging.info(f"Best cost: {best_cost:.4f}")
         logging.info(f"Converged in {len(history)} iterations")
-        
+
         return {
-            'best_partition': best_partition,
+            'best_partition': lbbd_result['best_partition'],
             'best_cost': best_cost,
+            'best_depot': lbbd_result['best_depot'],
             'history': history,
             'runtime': runtime,
             'config': config,
-            'converged': len(history) < config['max_iterations']
+            'converged': lbbd_result['converged'],
+            'final_gap': lbbd_result['final_gap']
         }
         
     except Exception as e:

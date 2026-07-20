@@ -11,7 +11,6 @@ LBBD_CONFIGS = [
         'epsilon': 0.1,
         'max_iterations': 5,
         'tolerance': 1e-2,
-        'max_cuts': 10,
         'verbose': True
     },
     {
@@ -21,7 +20,6 @@ LBBD_CONFIGS = [
         'epsilon': 0.1,
         'max_iterations': 10,
         'tolerance': 1e-2,
-        'max_cuts': 20,
         'verbose': True
     },
     {
@@ -31,7 +29,6 @@ LBBD_CONFIGS = [
         'epsilon': 0.1,
         'max_iterations': 20,
         'tolerance': 1e-3,
-        'max_cuts': 50,
         'verbose': True
     },
     {
@@ -41,7 +38,6 @@ LBBD_CONFIGS = [
         'epsilon': 0.05,
         'max_iterations': 50,
         'tolerance': 1e-4,
-        'max_cuts': 100,
         'verbose': True
     },
     {
@@ -51,7 +47,6 @@ LBBD_CONFIGS = [
         'epsilon': 0.01,
         'max_iterations': 100,
         'tolerance': 1e-5,
-        'max_cuts': 200,
         'verbose': True
     },
     {
@@ -61,7 +56,6 @@ LBBD_CONFIGS = [
         'epsilon': 0.05,
         'max_iterations': 50,
         'tolerance': 1e-4,
-        'max_cuts': 100,
         'verbose': True
     }
 ]

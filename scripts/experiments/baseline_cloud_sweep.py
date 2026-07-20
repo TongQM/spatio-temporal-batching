@@ -285,6 +285,31 @@ def _save_json(path: Path, payload: Dict[str, Any]) -> None:
         json.dump(payload, f, indent=2)
 
 
+def _load_valid_resume_payload(setting_path: Path, setting: Dict[str, Any]):
+    """Load a cached setting payload only if it was computed for the SAME setting.
+
+    The cache is keyed by (baseline slug, setting index) on disk; after a grid,
+    view, or ordering change the same index can denote a different (Lambda, wr)
+    point, so blindly reusing the file would silently mis-attribute old results
+    to the new sweep. Returns the payload dict, or None if missing/stale.
+    """
+    try:
+        with setting_path.open() as f:
+            payload = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    # Normalize the current setting through a JSON round-trip so tuples/ints
+    # compare the way the cache stored them.
+    current = json.loads(json.dumps(setting))
+    if payload.get("setting") != current:
+        print(
+            f"  [resume] {setting_path} was computed for a different setting "
+            f"— recomputing instead of reusing it."
+        )
+        return None
+    return payload
+
+
 def _worker_init(args_dict: Dict[str, Any]) -> None:
     global _WORKER_ARGS, _WORKER_DATA_CTX, _WORKER_SERVICE_SPECS, _WORKER_J_FUNCTION
     _WORKER_ARGS = argparse.Namespace(**args_dict)
@@ -324,16 +349,16 @@ def _run_setting_task(task: Dict[str, Any]) -> Dict[str, Any]:
     setting_path = baseline_dir / f"setting_{setting_index:02d}.json"
 
     if task["resume"] and setting_path.exists():
-        with setting_path.open() as f:
-            payload = json.load(f)
-        return {
-            "status": "resumed",
-            "service_key": service_key,
-            "baseline_name": spec["display_name"],
-            "setting_index": setting_index,
-            "setting_label": setting["setting_label"],
-            "row": payload["row"],
-        }
+        payload = _load_valid_resume_payload(setting_path, setting)
+        if payload is not None:
+            return {
+                "status": "resumed",
+                "service_key": service_key,
+                "baseline_name": spec["display_name"],
+                "setting_index": setting_index,
+                "setting_label": setting["setting_label"],
+                "row": payload["row"],
+            }
 
     geodata, prob_dict, omega_dict = data_ctx[spec["data_group"]]
     method = spec["make_method"](setting)
@@ -442,7 +467,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--out_dir", type=str, default=None)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--fr_delta", type=float, default=1.0)
     parser.add_argument(
         "--view",
         choices=["regime", "hyper"],
@@ -848,6 +872,11 @@ def _od_fleet_grid(Lambda: float) -> List[int]:
     return sorted(set(raw))
 
 
+# Designs for regime-insensitive baselines (design ignores Lambda/wr/wv) are
+# memoized per process so the regime grid re-simulates but does not re-solve.
+_REGIME_INSENSITIVE_DESIGN_MEMO: Dict[Any, Any] = {}
+
+
 class _PartitionKSweep:
     """Wrapper that sweeps num_districts for a partition baseline.
 
@@ -857,16 +886,24 @@ class _PartitionKSweep:
     The reported EvaluationResult uses per-rider metrics as usual.
     """
 
-    def __init__(self, base_cls, k_grid, ctor_grid=None, **base_kwargs):
+    def __init__(self, base_cls, k_grid, ctor_grid=None,
+                 regime_insensitive=False, **base_kwargs):
         """Sweep partition method over K and (optionally) a constructor-arg grid.
 
         ``ctor_grid`` is an optional dict mapping constructor-arg name to
         list of values. The wrapper sweeps the Cartesian product of K and
         those values, re-instantiating the baseline for each combo.
+
+        ``regime_insensitive=True`` declares that ``base_cls.design`` ignores
+        (Lambda, wr, wv) — e.g. CarlssonPartition with a fixed ``T_fixed`` —
+        so identical designs can be memoized across regime points within a
+        process instead of being re-solved at every (Lambda, wr) grid point.
+        Only the simulation step depends on the regime in that case.
         """
         self.base_cls = base_cls
         self.k_grid = list(k_grid)
         self.ctor_grid = dict(ctor_grid) if ctor_grid else {}
+        self.regime_insensitive = bool(regime_insensitive)
         self.base_kwargs = base_kwargs
 
     def _iter_ctor_combos(self):
@@ -880,16 +917,16 @@ class _PartitionKSweep:
 
     def design(self, geodata, prob_dict, Omega_dict, J_function,
                num_districts, **kwargs):
+        # No solve here: run_baseline passes the returned design straight into
+        # custom_simulate, which sweeps and re-designs every combo itself. A
+        # real solve here was pure discarded work.
         self._design_extra = kwargs
-        first_ctor = next(self._iter_ctor_combos())
-        method = self.base_cls(**{**self.base_kwargs, **first_ctor})
-        return method.design(geodata, prob_dict, Omega_dict, J_function,
-                             num_districts, **kwargs)
+        return None
 
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict,
                         J_function, Lambda, wr, wv,
                         fleet_cost_rate=0.0, **kwargs):
-        from lib.baselines.base import simulate_design
+        from lib.baselines.base import simulate_design, aggregate_selection_cost
 
         best_result = None
         best_sel = float("inf")
@@ -900,8 +937,20 @@ class _PartitionKSweep:
         for k in self.k_grid:
           for ctor_extra in self._iter_ctor_combos():
             method = self.base_cls(**{**self.base_kwargs, **ctor_extra})
-            d = method.design(geodata, prob_dict, Omega_dict, J_function, k,
-                              Lambda=Lambda, wr=wr, wv=wv, **design_kw)
+            memo_key = None
+            if self.regime_insensitive:
+                memo_key = (
+                    self.base_cls.__name__, k,
+                    tuple(sorted(ctor_extra.items())),
+                    tuple(sorted(design_kw.items())),
+                )
+            if memo_key is not None and memo_key in _REGIME_INSENSITIVE_DESIGN_MEMO:
+                d = _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key]
+            else:
+                d = method.design(geodata, prob_dict, Omega_dict, J_function, k,
+                                  Lambda=Lambda, wr=wr, wv=wv, **design_kw)
+                if memo_key is not None:
+                    _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key] = d
             if hasattr(method, "custom_simulate"):
                 r = method.custom_simulate(
                     d, geodata, prob_dict, Omega_dict, J_function,
@@ -912,7 +961,7 @@ class _PartitionKSweep:
                     d, geodata, prob_dict, Omega_dict, J_function,
                     Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate,
                 )
-            sel_cost = r.provider_cost + wr * r.total_user_time * Lambda
+            sel_cost = aggregate_selection_cost(r, Lambda, wr)
             if sel_cost < best_sel:
                 best_sel = sel_cost
                 best_result = r
@@ -957,21 +1006,16 @@ class _FRDetourSweep:
                            if k not in ("Lambda", "wr", "wv")}
         self._design_regime = {k: kwargs[k] for k in ("Lambda", "wr", "wv")
                                if k in kwargs}
-        method = FRDetour(
-            delta=self.combos[0][0],
-            max_fleet=float(self.combos[0][1]),
-            max_iters=self.max_iters,
-            n_saa=self.n_saa,
-            max_cg_iters=self.max_cg_iters,
-            T_values=self.T_values,
-            **self.extra_kw,
-        )
-        return method.design(geodata, prob_dict, Omega_dict, J_function,
-                             num_districts, **kwargs)
+        # No solve here: custom_simulate re-designs every combo (including the
+        # first) and ignores the design passed in, so a full Benders/CG solve
+        # here was pure discarded work.
+        return None
 
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict,
                         J_function, Lambda, wr, wv,
                         fleet_cost_rate=0.0, **kwargs):
+        from lib.baselines.base import aggregate_selection_cost
+
         args = self._design_args
         extra = dict(self._design_kw)
 
@@ -996,7 +1040,7 @@ class _FRDetourSweep:
                         d, geodata, prob_dict, Omega_dict, J_function,
                         Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate,
                     )
-                    sel = r.provider_cost + wr * r.total_user_time * Lambda
+                    sel = aggregate_selection_cost(r, Lambda, wr)
                     if sel < best_sel:
                         best_sel = sel
                         best_result = r
@@ -1107,6 +1151,9 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 CarlssonPartition,
                 k_grid=[2, 3, 4, 5, 6],
                 ctor_grid={"T_fixed": [0.1, 0.2, 0.3, 0.5, 0.8, 1.0]},
+                # CarlssonPartition.design with fixed T_fixed ignores
+                # (Lambda, wr, wv): memoize designs across regime points.
+                regime_insensitive=True,
             ),
         },
         "tp_lit": {
@@ -1327,6 +1374,14 @@ def main() -> None:
     service_specs = _build_specs_for_view(args)
 
     aggregate_rows: List[Dict[str, Any]] = []
+    failed_settings: List[Dict[str, Any]] = []
+    if args.resume and args.out_dir is None:
+        print(
+            "WARNING: --resume has no effect without --out_dir — the default "
+            "output folder is timestamped, so no cached settings can exist in "
+            "it. Pass --out_dir pointing at the previous sweep folder to "
+            "actually resume."
+        )
     experiment_meta = {
         "timestamp": datetime.now().isoformat(),
         "view": args.view,
@@ -1358,7 +1413,6 @@ def main() -> None:
         "tp_candidates": args.tp_candidates,
         "tp_region_km": args.tp_region_km,
         "tp_region_low": args.tp_region_low,
-        "fr_delta": args.fr_delta,
         "shapefile": getattr(args, "shapefile", None),
         "road_network": getattr(args, "road_network", False),
         "real_subset_size": getattr(args, "real_subset_size", None),
@@ -1383,12 +1437,12 @@ def main() -> None:
             setting_path = baseline_dir / f"setting_{setting_index:02d}.json"
 
             if args.resume and setting_path.exists():
-                with setting_path.open() as f:
-                    payload = json.load(f)
-                baseline_rows_map[service_key].append(payload["row"])
-                aggregate_rows.append(payload["row"])
-                print(f"  [{setting_index:02d}] resumed {setting['setting_label']}")
-                continue
+                payload = _load_valid_resume_payload(setting_path, setting)
+                if payload is not None:
+                    baseline_rows_map[service_key].append(payload["row"])
+                    aggregate_rows.append(payload["row"])
+                    print(f"  [{setting_index:02d}] resumed {setting['setting_label']}")
+                    continue
 
             print(f"  [{setting_index:02d}] queued {setting['setting_label']}")
             tasks.append(
@@ -1426,12 +1480,20 @@ def main() -> None:
                 flush=True,
             )
             task_result = _run_setting_task(task)
-            if task_result["status"] == "completed":
+            if task_result["status"] in ("completed", "resumed"):
                 baseline_rows_map[service_key].append(task_result["row"])
                 aggregate_rows.append(task_result["row"])
-            elif task_result["status"] == "resumed":
-                baseline_rows_map[service_key].append(task_result["row"])
-                aggregate_rows.append(task_result["row"])
+            else:
+                failed_settings.append({
+                    "baseline": spec["display_name"],
+                    "setting_index": setting_index,
+                    "setting_label": setting["setting_label"],
+                    "reason": "run_baseline returned None (see traceback above)",
+                })
+                print(
+                    f"  [{spec['display_name']} #{setting_index:02d}] "
+                    f"FAILED {setting['setting_label']} — recorded, not plotted"
+                )
     else:
         print(f"\nRunning {len(tasks)} sweep settings with {args.jobs} worker processes.")
         with concurrent.futures.ProcessPoolExecutor(
@@ -1454,6 +1516,12 @@ def main() -> None:
                         f"ERROR — {setting['setting_label']} — {exc}"
                     )
                     traceback.print_exc()
+                    failed_settings.append({
+                        "baseline": spec["display_name"],
+                        "setting_index": setting_index,
+                        "setting_label": setting["setting_label"],
+                        "reason": f"worker raised: {exc}",
+                    })
                     continue
 
                 status = task_result["status"]
@@ -1472,9 +1540,15 @@ def main() -> None:
                         f"resumed {setting['setting_label']}"
                     )
                 else:
+                    failed_settings.append({
+                        "baseline": spec["display_name"],
+                        "setting_index": setting_index,
+                        "setting_label": setting["setting_label"],
+                        "reason": "run_baseline returned None (see worker traceback)",
+                    })
                     print(
                         f"  [{spec['display_name']} #{setting_index:02d}] "
-                        f"skipped {setting['setting_label']}"
+                        f"FAILED {setting['setting_label']} — recorded, not plotted"
                     )
 
     for service_key, spec in service_specs.items():
@@ -1486,6 +1560,17 @@ def main() -> None:
             baseline_dir = out_dir / _slugify(spec["display_name"])
             pd.DataFrame(baseline_rows).to_csv(baseline_dir / "summary.csv", index=False)
 
+    if failed_settings:
+        print(
+            f"\nWARNING: {len(failed_settings)} sweep setting(s) FAILED and are "
+            f"missing from the CSV/plot (recorded in aggregate_results.json):"
+        )
+        for fs in failed_settings:
+            print(
+                f"  - {fs['baseline']} #{fs['setting_index']:02d} "
+                f"{fs['setting_label']}: {fs['reason']}"
+            )
+
     if not aggregate_rows:
         raise RuntimeError("No sweep results were produced.")
 
@@ -1493,7 +1578,11 @@ def main() -> None:
     aggregate_df.to_csv(out_dir / "aggregate_summary.csv", index=False)
     _save_json(
         out_dir / "aggregate_results.json",
-        {"experiment": experiment_meta, "rows": aggregate_rows},
+        {
+            "experiment": experiment_meta,
+            "rows": aggregate_rows,
+            "failed_settings": failed_settings,
+        },
     )
     _plot_cloud(aggregate_df, out_dir / "scatter_user_provider_cloud.png", experiment_meta)
 

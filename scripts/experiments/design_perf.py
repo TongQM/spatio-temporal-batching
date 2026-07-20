@@ -24,48 +24,19 @@ import matplotlib
 matplotlib.use('Agg')  # Use non-interactive backend to prevent display
 import matplotlib.pyplot as plt
 from lib.algorithm import Partition
-from lib.data import GeoData
-import networkx as nx
+from lib.toy_sim import (
+    ToyGeoData as SharedToyGeoData,
+    create_true_distribution_sampler,
+    calculate_tsp_length,
+)
 import warnings
 import time
+import traceback
 from dataclasses import dataclass
 from typing import List, Dict, Tuple, Optional
-from scipy.stats import beta, gamma, multivariate_normal
-from scipy.spatial.distance import pdist, squareform
-from scipy.sparse.csgraph import minimum_spanning_tree
-
-# Try to import python_tsp, fallback to MST if not available
-try:
-    from python_tsp.heuristics import solve_tsp_local_search, solve_tsp_simulated_annealing
-    from python_tsp.exact import solve_tsp_dynamic_programming
-    PYTHON_TSP_AVAILABLE = True
-except Exception:
-    PYTHON_TSP_AVAILABLE = False
+from scipy.stats import beta, gamma
 
 warnings.filterwarnings('ignore')
-
-# Use same configuration as simulate_service_designs.py
-class MixedGaussianConfig:
-    """Centralized configuration for truncated mixed-Gaussian distribution"""
-    
-    @staticmethod
-    def get_cluster_centers(grid_size: int):
-        """Get cluster centers scaled to grid size"""
-        return [
-            (grid_size * 0.25, grid_size * 0.25),  # Top-left cluster
-            (grid_size * 0.75, grid_size * 0.25),  # Top-right cluster  
-            (grid_size * 0.50, grid_size * 0.75)   # Bottom-center cluster
-        ]
-    
-    @staticmethod
-    def get_cluster_weights():
-        """Get cluster mixing weights"""
-        return [0.4, 0.35, 0.25]
-    
-    @staticmethod
-    def get_cluster_sigmas(grid_size: int):
-        """Get cluster standard deviations scaled to grid size"""
-        return [grid_size * 0.15 * 0.5, grid_size * 0.16 * 0.5, grid_size * 0.12 * 0.5]
 
 @dataclass
 class DesignResult:
@@ -86,39 +57,23 @@ class SimulationResult:
     provider_cost: float
     success: bool
 
-class ToyGeoData(GeoData):
-    """Geographic data class matching simulate_service_designs.py"""
-    
+class ToyGeoData(SharedToyGeoData):
+    """Local variant of lib.toy_sim.ToyGeoData.
+
+    Deliberate divergences from the shared class (kept local, do NOT unify):
+    - get_area returns 1.0 per block, NOT 100.0/n_blocks (the two coincide only
+      at the default 10x10 grid; this script's historical behavior is 1.0).
+    - get_coord_in_miles raises on an unknown block id instead of returning
+      (0.0, 0.0).
+    - adds directed arc structures (arc_list, in/out arc dicts) that the shared
+      class does not build.
+    """
+
     def __init__(self, n_blocks, grid_size, service_region_miles=10.0, seed=42):
-        np.random.seed(seed)
-        self.n_blocks = n_blocks
-        self.grid_size = grid_size
-        self.service_region_miles = service_region_miles
-        self.miles_per_grid_unit = service_region_miles / grid_size
-        self.short_geoid_list = [f"BLK{i:03d}" for i in range(n_blocks)]
-        
-        # Create block graph
-        self.G = nx.Graph()
-        self.block_to_coord = {i: (i // grid_size, i % grid_size) for i in range(n_blocks)}
-        
-        # Add nodes and edges
-        for block_id in self.short_geoid_list:
-            self.G.add_node(block_id)
-        
-        for i in range(n_blocks):
-            for j in range(i+1, n_blocks):
-                coord1 = self.block_to_coord[i]
-                coord2 = self.block_to_coord[j]
-                if abs(coord1[0] - coord2[0]) + abs(coord1[1] - coord2[1]) == 1:
-                    self.G.add_edge(self.short_geoid_list[i], self.short_geoid_list[j])
-        
-        self.block_graph = self.G.copy()
-        self.areas = {block_id: 1.0 for block_id in self.short_geoid_list}
-        self.gdf = None
-        
+        super().__init__(n_blocks, grid_size, service_region_miles=service_region_miles, seed=seed)
         # Add arc structure methods
         self._build_arc_structures()
-    
+
     def _build_arc_structures(self):
         """Build directed arc list and precompute in/out arc dictionaries"""
         self.arc_list = []
@@ -144,29 +99,18 @@ class ToyGeoData(GeoData):
     
     def get_out_arcs(self, node):
         return self.out_arcs_dict.get(node, [])
-    
-    def get_dist(self, block1, block2):
-        """Euclidean distance in miles between blocks"""
-        if block1 == block2:
-            return 0.0
-        try:
-            i1 = self.short_geoid_list.index(block1)
-            i2 = self.short_geoid_list.index(block2)
-            coord1 = self.block_to_coord[i1]
-            coord2 = self.block_to_coord[i2]
-            euclidean_dist = np.sqrt((coord1[0] - coord2[0])**2 + (coord1[1] - coord2[1])**2)
-            return euclidean_dist * self.miles_per_grid_unit
-        except:
-            return float('inf')
-    
+
     def get_area(self, block_id):
+        # Deliberate divergence from lib.toy_sim.ToyGeoData (100.0/n_blocks):
+        # this script has always used a unit block area.
         return 1.0
-    
-    def get_K(self, block_id):
-        return 2.0
 
     def get_coord_in_miles(self, block_id: str) -> Tuple[float, float]:
-        """Return the center coordinate of a block in miles within the 10×10 region."""
+        """Return the center coordinate of a block in miles within the 10×10 region.
+
+        Diverges from the shared class: raises on an unknown block id instead
+        of returning (0.0, 0.0).
+        """
         idx = self.short_geoid_list.index(block_id)
         row = idx // self.grid_size
         col = idx % self.grid_size
@@ -174,63 +118,12 @@ class ToyGeoData(GeoData):
         y_miles = (row + 0.5) * self.miles_per_grid_unit
         return (x_miles, y_miles)
 
-def create_true_distribution_sampler(grid_size: int, seed: int = 42):
-    """Create sampler for properly truncated mixed-Gaussian distribution"""
-    np.random.seed(seed)
-    
-    # Use centralized configuration
-    cluster_centers = MixedGaussianConfig.get_cluster_centers(grid_size)
-    cluster_weights = MixedGaussianConfig.get_cluster_weights()
-    cluster_sigmas = MixedGaussianConfig.get_cluster_sigmas(grid_size)
-    
-    # Calculate truncation probabilities for each cluster
-    service_bounds = [0, grid_size - 1]
-    truncated_weights = []
-    
-    for i, (center, sigma) in enumerate(zip(cluster_centers, cluster_sigmas)):
-        # Create 2D Gaussian distribution for this cluster
-        cov_matrix = [[sigma**2, 0], [0, sigma**2]]  # Independent x,y
-        mvn = multivariate_normal(mean=center, cov=cov_matrix)
-        
-        # Calculate probability mass within service region
-        prob_inside = mvn.cdf([grid_size-1, grid_size-1]) - mvn.cdf([grid_size-1, 0]) - mvn.cdf([0, grid_size-1]) + mvn.cdf([0, 0])
-        truncated_weights.append(cluster_weights[i] * prob_inside)
-    
-    # Normalize truncated weights
-    total_truncated_weight = sum(truncated_weights)
-    truncated_weights = [w / total_truncated_weight for w in truncated_weights]
-    
-    def sample_from_true_distribution(n_samples: int, random_seed=None):
-        """Sample from properly truncated mixed-Gaussian distribution"""
-        if random_seed is not None:
-            np.random.seed(random_seed)
-            
-        samples = []
-        max_attempts = n_samples * 5  # Prevent infinite loops
-        attempts = 0
-        
-        while len(samples) < n_samples and attempts < max_attempts:
-            # Choose cluster according to truncated weights
-            cluster_idx = np.random.choice(len(cluster_centers), p=truncated_weights)
-            center = cluster_centers[cluster_idx]
-            sigma = cluster_sigmas[cluster_idx]
-            
-            # Sample from chosen Gaussian cluster
-            x = np.random.normal(center[0], sigma)
-            y = np.random.normal(center[1], sigma)
-            
-            # Accept only if within service region (proper truncation)
-            if 0 <= x <= grid_size - 1 and 0 <= y <= grid_size - 1:
-                samples.append((x, y))
-            
-            attempts += 1
-        
-        return samples
-    
-    return sample_from_true_distribution
-
 def create_nominal_distribution(grid_size: int, n_samples: int, seed: int = 42):
-    """Create nominal distribution by sampling from true distribution and aggregating by blocks"""
+    """Create nominal distribution by sampling from true distribution and aggregating by blocks
+
+    Local variant: unlike lib.toy_sim.create_nominal_distribution, this also
+    returns the raw demand samples (needed downstream), so it is kept here.
+    """
     np.random.seed(seed)
     n_blocks = grid_size * grid_size
     short_geoid_list = [f"BLK{i:03d}" for i in range(n_blocks)]
@@ -276,7 +169,13 @@ def create_odd_features(grid_size, seed=42):
             Omega_dict[block_id] = np.array([feature1, feature2])
     
     def J_function(omega):
-        """ODD cost function"""
+        """ODD cost function.
+
+        NOTE: deliberately a CONSTANT here, unlike
+        simulate_service_designs.py, whose J is 0.6*omega[0] + 0.4*omega[1].
+        The two scripts do NOT share an ODD cost model — do not compare their
+        absolute ODD/provider costs directly.
+        """
         return 30
         # return 0.1 * (omega[0]**1.5 + omega[1]**1.2)
     
@@ -394,72 +293,6 @@ def solve_worst_case_with_cqcp(geodata, empirical_prob_dict, epsilon, seed=42):
         print(f"    CQCP solver failed: {e}")
         return None, False
 
-def sample_demand_points_in_district(geo_data, assigned_blocks, dispatch_demand, sampler):
-    """Sample demand points within assigned blocks of a district"""
-    points = []
-    attempts = 0
-    max_attempts = dispatch_demand * 5
-    
-    while len(points) < dispatch_demand and attempts < max_attempts:
-        # Sample a point from true distribution
-        candidate_points = sampler(1)
-        if candidate_points:
-            x, y = candidate_points[0]
-            # Determine which block this point falls into
-            grid_size = geo_data.grid_size
-            block_row = int(np.clip(np.floor(x), 0, grid_size - 1))
-            block_col = int(np.clip(np.floor(y), 0, grid_size - 1))
-            block_idx = block_row * grid_size + block_col
-            block_id = geo_data.short_geoid_list[block_idx]
-            
-            # Accept if point is in assigned blocks
-            if block_id in assigned_blocks:
-                # Convert to miles coordinates
-                x_miles = x * geo_data.miles_per_grid_unit
-                y_miles = y * geo_data.miles_per_grid_unit
-                points.append((x_miles, y_miles))
-        
-        attempts += 1
-    
-    return points
-
-def calculate_tsp_length(points: List[Tuple[float, float]], use_exact: bool = True) -> float:
-    """Compute TSP tour length using python_tsp if available; fallback to MST.
-
-    - Exact DP for very small n, SA for medium n, local search for larger n.
-    - Fallback: 2 × MST length (conservative upper bound for metric TSP).
-    - Two-point case returns 2 × Euclidean distance (out-and-back).
-    """
-    if len(points) <= 1:
-        return 0.0
-
-    if len(points) == 2:
-        (x1, y1), (x2, y2) = points
-        return 2.0 * np.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2)
-
-    coords = np.array(points)
-    dist_matrix = squareform(pdist(coords, 'euclidean'))
-
-    if use_exact and PYTHON_TSP_AVAILABLE:
-        try:
-            n = len(points)
-            if n <= 12:
-                _, distance = solve_tsp_dynamic_programming(dist_matrix)
-                return float(distance)
-            elif n <= 30:
-                _, distance = solve_tsp_simulated_annealing(dist_matrix, max_processing_time=2.0)
-                return float(distance)
-            else:
-                _, distance = solve_tsp_local_search(dist_matrix)
-                return float(distance)
-        except Exception:
-            pass  # Fall through to MST fallback
-
-    # MST fallback
-    mst = minimum_spanning_tree(dist_matrix)
-    mst_length = float(mst.sum())
-    return 2.0 * mst_length
-
 def evaluate_design_via_simulation(geo_data: ToyGeoData,
                                  design: DesignResult,
                                  prob_dict: Dict[str, float],
@@ -480,7 +313,7 @@ def evaluate_design_via_simulation(geo_data: ToyGeoData,
         # Constants matching simulate_service_designs.py
         SERVICE_HOURS = 12.0  # 8am to 8pm
         wr = 1.0  # Time-to-cost conversion factor
-        wv = 10.0  # Vehicle speed (miles/hour)
+        VEHICLE_SPEED_MPH = 10.0  # physical speed; wv is a cost weight, not a speed
         
         block_ids = geo_data.short_geoid_list
         N = len(block_ids)
@@ -538,8 +371,9 @@ def evaluate_design_via_simulation(geo_data: ToyGeoData,
                 # Sample number of demands for this dispatch using per-hour arrival rate
                 # Expected demands in one dispatch interval = (lambda_per_hour * mass) * T_star
                 dispatch_lambda = (lambda_per_hour * district_prob_mass) * T_star
-                # Use trial_seed for reproducible trials with different random realizations
-                np.random.seed(trial_seed + hash((root_id, dispatch)) % 1000)
+                # Trial-aware, run-stable seed (ints only: hash() of strings is
+                # salted per process, and %1000 caused cross-dispatch collisions)
+                np.random.seed((trial_seed * 100_003 + root_idx * 7_919 + dispatch) % (2**32))
                 dispatch_demand = np.random.poisson(dispatch_lambda)
                 
                 if dispatch_demand > 0:
@@ -589,15 +423,21 @@ def evaluate_design_via_simulation(geo_data: ToyGeoData,
                         tsp_length = calculate_tsp_length(tsp_points, use_exact=True)
                         district_travel += tsp_length
             
-            district_travel_cost = district_travel / T_star
-            
+            # district_travel is a DAY-TOTAL over num_dispatches tours; amortize
+            # over the simulated horizon (num_dispatches * T_star) for a per-hour
+            # rate on the same scale as linehaul/ODD. Dividing the day-total by
+            # T_star inflated this term by ~num_dispatches.
+            district_travel_cost = district_travel / (num_dispatches * T_star)
+
             # Total provider cost
             district_provider_cost = district_linehaul + district_odd + district_travel_cost
-            
+
             # User costs
             district_wait = T_star
-            # Worst rider in a dispatch experiences outbound linehaul only (depot→root)
-            district_travel_time = (district_travel + root_depot_dist) / wv
+            # Worst rider experiences ONE dispatch's tour (day-average) plus
+            # outbound linehaul (depot→root), at physical vehicle speed
+            avg_travel_per_dispatch = district_travel / num_dispatches
+            district_travel_time = (avg_travel_per_dispatch + root_depot_dist) / VEHICLE_SPEED_MPH
             district_user_cost = wr * (district_wait + district_travel_time)
             
             # Total district cost
@@ -627,12 +467,16 @@ def evaluate_design_via_simulation(geo_data: ToyGeoData,
         )
         
     except Exception as e:
+        # Report the failure honestly: do NOT substitute the optimization
+        # objective for simulated costs (evaluation must not inherit
+        # optimization-time surrogates), and do not count this as a success.
         print(f"    Simulation evaluation ({eval_type}) failed: {e}")
+        traceback.print_exc()
         return SimulationResult(
-            total_cost=design.obj_val,
-            user_cost=design.obj_val * 0.6,
-            provider_cost=design.obj_val * 0.4,
-            success=True
+            total_cost=float('inf'),
+            user_cost=float('inf'),
+            provider_cost=float('inf'),
+            success=False
         )
 
 def run_sample_size_analysis(epsilon_0: float = 2.0,

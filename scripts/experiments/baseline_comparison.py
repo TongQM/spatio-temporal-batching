@@ -307,6 +307,17 @@ def main():
 
     # -- Spatial group 1: Grid (partition-based methods) --------------------
     grid_geodata = build_geodata(args)
+    # Attach road shortest-path distances so geodata.get_dist returns road km
+    # (same as baseline_cloud_sweep). Without this, --road_network fetched the
+    # OSM network and then every baseline silently evaluated on Euclidean
+    # distances while the metadata claimed the road regime.
+    if road_network is not None and hasattr(grid_geodata, "attach_road_distances"):
+        try:
+            grid_geodata.attach_road_distances(road_network)
+            print(f"[real-data] road distance matrix attached "
+                  f"({len(grid_geodata.short_geoid_list)}^2 centroid pairs)")
+        except Exception as e:
+            print(f"[real-data] road distance matrix attach failed: {e}")
     grid_prob = build_prob_dict(grid_geodata)
     grid_omega = build_omega_dict(grid_geodata, use_odd=args.use_odd)
 

@@ -21,6 +21,7 @@ import numpy as np
 from lib.baselines.base import (
     BETA, BaselineMethod, EvaluationResult, ServiceDesign,
     VEHICLE_SPEED_KMH, _effective_fleet_size, _get_pos,
+    aggregate_selection_cost,
 )
 from lib.constants import DEFAULT_FLEET_COST_RATE
 
@@ -217,7 +218,7 @@ class FullyOD(BaselineMethod):
             # optimizer accounts for all riders experiencing the queue, not
             # just one. The EvaluationResult still reports per-rider user
             # metrics for cross-method comparability.
-            selection_cost = result.provider_cost + wr * result.total_user_time * Lambda
+            selection_cost = aggregate_selection_cost(result, Lambda, wr)
             if selection_cost < best_total:
                 best_total = selection_cost
                 best_result = result

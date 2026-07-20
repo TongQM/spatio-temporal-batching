@@ -3,6 +3,16 @@
 Pareto Frontier Analysis: User Cost vs Provider Cost Trade-offs
 Analyzes the trade-off between user costs and provider costs by varying wr/wv ratios.
 Uses 10×10 grid configuration for consistent comparison.
+
+IMPORTANT — design-layer analysis only. All reported user/provider costs are
+computed from the closed-form BHH surrogate (beta * sqrt(Lambda * T) * alpha),
+NOT from sampled-demand simulation. Per the repo contract (.claude/CLAUDE.md),
+these are optimization-time approximations: they show how the optimizer's own
+objective trades off, and share any systematic BHH bias with the optimizer.
+Do not overlay this frontier on the baseline-cloud plots or cite it as a
+simulated evaluation; use lib/baselines/base.simulate_design for that.
+The reported std reflects random-search variability across trials, not demand
+realization variability.
 """
 
 import sys
@@ -12,9 +22,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import numpy as np
 import matplotlib.pyplot as plt
 from lib.algorithm import Partition
-from lib.data import GeoData
 from lib.constants import TSP_TRAVEL_DISCOUNT
-import networkx as nx
+from lib.toy_sim import MixedGaussianConfig, ToyGeoData as SharedToyGeoData
 import time
 import pandas as pd
 from dataclasses import dataclass
@@ -22,102 +31,24 @@ from typing import List, Dict, Tuple, Optional
 import json
 from datetime import datetime
 
-# Reuse configuration classes from simulate_service_designs.py
-class MixedGaussianConfig:
-    """Centralized configuration for truncated mixed-Gaussian distribution"""
-    
-    @staticmethod
-    def get_cluster_centers(grid_size: int):
-        """Get cluster centers scaled to grid size"""
-        return [
-            (grid_size * 0.25, grid_size * 0.25),  # Top-left cluster
-            (grid_size * 0.75, grid_size * 0.25),  # Top-right cluster  
-            (grid_size * 0.50, grid_size * 0.75)   # Bottom-center cluster
-        ]
-    
-    @staticmethod
-    def get_cluster_weights():
-        """Get cluster mixing weights"""
-        return [0.4, 0.35, 0.25]
-    
-    @staticmethod
-    def get_cluster_sigmas(grid_size: int):
-        """Get cluster standard deviations scaled to grid size"""
-        return [grid_size * 0.15 * 0.5, grid_size * 0.16 * 0.5, grid_size * 0.12 * 0.5]
+class ToyGeoData(SharedToyGeoData):
+    """Local variant of lib.toy_sim.ToyGeoData.
 
-class ToyGeoData(GeoData):
-    """Toy geographic data for simulation testing with fixed service region"""
-    
+    Deliberate divergence from the shared class (kept local, do NOT unify):
+    get_area returns 1.0 per block via area_cache, NOT 100.0/n_blocks (the two
+    coincide only at the default 10x10 grid; this script's historical behavior
+    is 1.0). get_dist is inherited (behaviorally identical to the old local
+    copy); the inherited get_coord_in_miles/get_K helpers are unused here.
+    """
+
     def __init__(self, n_blocks, grid_size, service_region_miles=10.0, seed=42):
-        np.random.seed(seed)
-        self.n_blocks = n_blocks
-        self.grid_size = grid_size
-        self.service_region_miles = service_region_miles  # Fixed service region size
-        self.miles_per_grid_unit = service_region_miles / grid_size  # Resolution scaling
-        self.short_geoid_list = [f"BLK{i:03d}" for i in range(n_blocks)]
-        
-        # Create block graph using block IDs as nodes
-        self.G = nx.Graph()
-        self.block_to_coord = {i: (i // grid_size, i % grid_size) for i in range(n_blocks)}
-        
-        # Add all block IDs as nodes
-        for block_id in self.short_geoid_list:
-            self.G.add_node(block_id)
-        
-        # Add edges between adjacent blocks
-        for i in range(n_blocks):
-            for j in range(i+1, n_blocks):
-                coord1 = self.block_to_coord[i]
-                coord2 = self.block_to_coord[j]
-                if abs(coord1[0] - coord2[0]) + abs(coord1[1] - coord2[1]) == 1:
-                    self.G.add_edge(self.short_geoid_list[i], self.short_geoid_list[j])
-        
-        # Create block graph for contiguity
-        self.block_graph = nx.Graph()
-        for i in range(n_blocks):
-            self.block_graph.add_node(self.short_geoid_list[i])
-        
-        for i in range(n_blocks):
-            for j in range(i+1, n_blocks):
-                coord1 = self.block_to_coord[i]
-                coord2 = self.block_to_coord[j]
-                if abs(coord1[0] - coord2[0]) + abs(coord1[1] - coord2[1]) == 1:
-                    self.block_graph.add_edge(self.short_geoid_list[i], self.short_geoid_list[j])
-        
-        # Set attributes
-        self.areas = {block_id: 1.0 for block_id in self.short_geoid_list}
-        self.gdf = None
-        
+        super().__init__(n_blocks, grid_size, service_region_miles=service_region_miles, seed=seed)
         # Cache area data for faster access
         self.area_cache = {block_id: 1.0 for block_id in self.short_geoid_list}
-    
+
     def get_area(self, block_id):
         """Get area for a block (required by algorithm)"""
         return self.area_cache.get(block_id, 1.0)
-    
-    def get_dist(self, block1, block2):
-        """Euclidean distance between blocks in miles using resolution scaling"""
-        if block1 == block2:
-            return 0.0
-        
-        # Get block indices
-        idx1 = self.short_geoid_list.index(block1) if block1 in self.short_geoid_list else None
-        idx2 = self.short_geoid_list.index(block2) if block2 in self.short_geoid_list else None
-        
-        if idx1 is None or idx2 is None:
-            return float('inf')
-        
-        # Get coordinates and compute distance
-        coord1 = self.block_to_coord[idx1]
-        coord2 = self.block_to_coord[idx2]
-        
-        # Euclidean distance in grid units
-        dx = (coord1[0] - coord2[0])
-        dy = (coord1[1] - coord2[1])
-        grid_distance = (dx * dx + dy * dy) ** 0.5
-        
-        # Convert to miles using resolution scaling
-        return grid_distance * self.miles_per_grid_unit
 
 @dataclass
 class ParetoPoint:
@@ -137,7 +68,13 @@ class ParetoPoint:
     computation_time: float
 
 def create_nominal_distribution(grid_size: int, n_samples: int = 1000, seed: int = 42) -> Dict[str, float]:
-    """Create nominal distribution by sampling from true mixed-Gaussian distribution"""
+    """Create nominal distribution by sampling from true mixed-Gaussian distribution
+
+    Local variant — diverges from lib.toy_sim.create_nominal_distribution:
+    samples with the RAW cluster weights (no truncation renormalization),
+    uses max_attempts = 10x, normalizes by len(samples) rather than n_samples,
+    and defaults to n_samples=1000. Kept local to preserve behavior.
+    """
     np.random.seed(seed)
     n_blocks = grid_size * grid_size
     short_geoid_list = [f"BLK{i:03d}" for i in range(n_blocks)]
@@ -312,7 +249,13 @@ def run_pareto_frontier_analysis(grid_size: int = 10, num_districts: int = 3,
     nominal_prob = create_nominal_distribution(grid_size, seed=seed)
     Omega_dict, J_function = create_omega_distribution(grid_size, seed=seed)
     
-    # Fix base speeds for evaluation (km/h or consistent units)
+    # Fixed calibration constants for the reporting scalarization.
+    # NOTE: these are script-local magic numbers with no recorded derivation
+    # (they do not come from lib/constants.py); wv_base here acts as a
+    # speed-like divisor in compute_cost_breakdown, which is NOT the repo-wide
+    # meaning of wv (cost per vehicle-km — see .claude/rules/baseline_sweep.md).
+    # Document a derivation or replace with lib constants before citing
+    # absolute numbers from this script.
     wr_base = 5.04
     wv_base = 18.710765208297367
     geo_data.wr = wr_base
@@ -401,8 +344,8 @@ def run_pareto_frontier_analysis(grid_size: int = 10, num_districts: int = 3,
         
         pareto_points.append(point)
         
-        print(f"   ✅ Provider cost (eval): {prov_mean:.2f} ± {prov_std:.2f}")
-        print(f"   ✅ User cost (eval): {user_mean:.2f} ± {user_std:.2f}")
+        print(f"   ✅ Provider cost (BHH surrogate): {prov_mean:.2f} ± {prov_std:.2f}")
+        print(f"   ✅ User cost (BHH surrogate): {user_mean:.2f} ± {user_std:.2f}")
         print(f"   ✅ Scalarized total θ·Prov+(1−θ)·User: {total_mean:.2f} ± {total_std:.2f}")
         print(f"   ⏱️  Time (mean over trials): {time_mean:.1f}s")
     
@@ -489,7 +432,8 @@ def visualize_pareto_frontier(pareto_points: List[ParetoPoint], save_path: str =
     
     # Create figure with subplots
     fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(16, 12))
-    fig.suptitle('Pareto Frontier Analysis: User vs Provider Costs', fontsize=16, fontweight='bold')
+    fig.suptitle('Pareto Frontier Analysis: User vs Provider Costs (BHH design surrogate)',
+                 fontsize=16, fontweight='bold')
     
     # 1. Main Pareto frontier plot
     # Use log scale for the frontier panel; avoid zeros by flooring values

@@ -31,6 +31,7 @@ from lib.baselines.base import (
     _centroid_block,
     _get_pos,
     _get_pos_road_aware,
+    aggregate_selection_cost,
 )
 from lib.constants import DEFAULT_FLEET_COST_RATE
 
@@ -728,7 +729,7 @@ class VCC(BaselineMethod):
                         design, geodata, prob_dict, Lambda, wr,
                         fleet_cost_rate, f_cap, walk_override=float(walk_km),
                     )
-                    sel_cost = result.provider_cost + wr * result.total_user_time * Lambda
+                    sel_cost = aggregate_selection_cost(result, Lambda, wr)
                     if sel_cost < best_sel:
                         best_sel = sel_cost
                         best_result = result

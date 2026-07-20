@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from lib.city_geodata import CityGeoData, CITY_CONFIGS
 from lib.baselines import JointNom
+from lib.baselines.base import aggregate_selection_cost
 from scripts.experiments.baseline_comparison import zero_J, build_prob_dict
 
 
@@ -41,7 +42,15 @@ def lighten(color, amount):
 
 
 def run_one(cg, rn, prob, omega, Lambda, wr, wv, k_grid):
-    """Run Joint-Nom with K sweep at one regime point. Pick best by aggregate cost."""
+    """Run Joint-Nom with K sweep at one regime point. Pick best by aggregate cost.
+
+    NOTE (comparability): this script uses the ANALYTIC evaluator
+    (method.evaluate → evaluate_design) with fleet_cost_rate=4.0, whereas
+    baseline_cloud_sweep produces Joint-Nom cloud points via Monte-Carlo
+    simulate_design with fleet_cost_rate defaulting to 0. Numbers from the two
+    scripts are NOT directly comparable at the same (Lambda, wr): they differ
+    by the BHH-vs-sampled-tour gap and by 4.0 * raw_fleet in provider cost.
+    """
     best_result = None
     best_sel = float("inf")
     best_K = None
@@ -54,7 +63,7 @@ def run_one(cg, rn, prob, omega, Lambda, wr, wv, k_grid):
             result = method.evaluate(design, cg, prob, omega, zero_J,
                                       Lambda=Lambda, wr=wr, wv=wv,
                                       fleet_cost_rate=4.0, road_network=rn)
-            sel = result.provider_cost + wr * result.total_user_time * Lambda
+            sel = aggregate_selection_cost(result, Lambda, wr)
             if sel < best_sel:
                 best_sel = sel
                 best_result = result
@@ -76,6 +85,11 @@ def sweep_city(city_key):
         for wr in WRS:
             t = time.monotonic()
             res, k = run_one(cg, rn, prob, omega, Lam, wr, 1.0, K_GRID)
+            if res is None:
+                # Every K failed for this regime point (e.g. solver error);
+                # record nothing rather than crash the whole city sweep.
+                print(f"  Λ={Lam:>3} wr={wr:>2}: ALL K FAILED — point skipped")
+                continue
             print(f"  Λ={Lam:>3} wr={wr:>2}: K={k}, prov={res.provider_cost:.1f}, "
                   f"user_t={res.total_user_time:.2f}h ({time.monotonic()-t:.1f}s)")
             rows.append({

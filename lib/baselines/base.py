@@ -113,6 +113,21 @@ class EvaluationResult:
         }
 
 
+def aggregate_selection_cost(result: "EvaluationResult", Lambda: float, wr: float) -> float:
+    """Aggregate cost used to select a best design from a hyperparameter grid.
+
+    This is the 'aggregate convention' documented in
+    .claude/rules/baseline_sweep.md: provider cost plus rider time cost summed
+    over all riders (wr * total_user_time * Lambda). It is a post-hoc selection
+    rule, not part of any baseline's own optimization objective.
+
+    Single source of truth — used by the OD/VCC internal fleet-grid sweeps and
+    the script-side best-of-grid wrappers alike, so a future change (e.g.
+    multiplying provider cost by wv) lands everywhere at once.
+    """
+    return result.provider_cost + wr * result.total_user_time * Lambda
+
+
 # ---------------------------------------------------------------------------
 # Abstract base class
 # ---------------------------------------------------------------------------
