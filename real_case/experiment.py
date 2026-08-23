@@ -149,7 +149,15 @@ def _evaluate_fixed_route_full(geodata, prob: Dict[str, float], epsilon_km: floa
 
     # Expected wait/transit using SimPy
     try:
-        wait_summary, transit_summary = ev.simulate_wait_and_transit_fixed_route_simpy(prob)
+        # sim_time MUST exceed several full route cycles.  HCT's routes take
+        # 7588 / 8657 / 11263 s per circuit, so the 3600 s default completes
+        # less than half of ONE loop: riders at stops the bus never reaches are
+        # never served and never recorded, and the reported wait is averaged
+        # over a biased subset (~19 min vs ~75 min converged, a 4x understate).
+        # 43200 s matches lib/evaluate.py:378 and the published Table 2
+        # (FR wait 70.31 min).
+        wait_summary, transit_summary = ev.simulate_wait_and_transit_fixed_route_simpy(
+            prob, sim_time=43200)
         # Mass-weighted averages across routes
         total_mass = sum(v[0] for v in wait_summary.values()) or 1.0
         expected_wait_time = sum(m * w for (m, w) in wait_summary.values()) / total_mass

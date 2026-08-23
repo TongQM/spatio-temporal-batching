@@ -9,6 +9,7 @@ from shapely.geometry import LineString, Point
 from lib.data import GeoData, RouteData
 from lib.constants import TSP_TRAVEL_DISCOUNT
 from lib.fleet_sizing import lambda_bar
+from lib.crn import check_horizon_covers_cycles, InvariantError
 
 '''
 Compare the costs incurred by different entities using different partitions plus operations.
@@ -264,6 +265,19 @@ class Evaluate:
         total_mass = sum(prob_dict.values())
         for key in arrivals:
             arrivals[key] = arrivals[key]  # keep mass as relative rate
+
+        # Invariant: the horizon must cover several full route cycles.  With
+        # sim_time below one cycle the bus never reaches the later stops, those
+        # riders are never served, and the reported wait is averaged over a
+        # biased subset (HCT: 18.6 min at 3600s vs 74.6 min converged).
+        _cycles = []
+        for _rt in routes:
+            _secs = [_s.get('SecondsToNextStop', 0) for _s in _rt.get('Stops', [])]
+            if _secs:
+                _cycles.append(sum(_secs))
+        if _cycles:
+            check_horizon_covers_cycles(sim_time, _cycles, min_cycles=3.0,
+                                        label="fixed-route SimPy")
 
         # 4) Define processes
         wait_records = {r: [] for r in mass_per_route}

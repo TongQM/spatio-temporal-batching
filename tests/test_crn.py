@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Tests for lib/crn.py -- shared demand realisations, MC error, invariants.
+
+Run:  python tests/test_crn.py
+"""
+import os, sys, math
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+
+import numpy as np
+from lib.crn import (sample_demand_scenarios, summarize, Estimate,
+                     check_horizon_covers_cycles, check_all_demand_served,
+                     check_throughput, InvariantError)
+
+_fail = []
+
+
+def check(name, fn):
+    try:
+        fn(); print(f"  PASS  {name}")
+    except AssertionError as e:
+        print(f"  FAIL  {name}: {e}"); _fail.append(name)
+    except Exception as e:
+        print(f"  ERROR {name}: {type(e).__name__}: {e}"); _fail.append(name)
+
+
+class _Geo:
+    """Minimal geodata stub: 4 blocks on a unit square, 1 km^2 each."""
+    short_geoid_list = ['a', 'b', 'c', 'd']
+    _pos = {'a': (0, 0), 'b': (1000, 0), 'c': (0, 1000), 'd': (1000, 1000)}
+    def get_position(self, b): return self._pos[b]
+    def get_area(self, b): return 1.0
+
+
+PROB = {'a': 0.4, 'b': 0.3, 'c': 0.2, 'd': 0.1}
+
+
+def test_same_seed_identical_realisations():
+    """CRN core property: same seed -> byte-identical demand."""
+    a = sample_demand_scenarios(_Geo(), PROB, Lambda=9.0, n_scenarios=50, seed=7)
+    b = sample_demand_scenarios(_Geo(), PROB, Lambda=9.0, n_scenarios=50, seed=7)
+    assert len(a) == len(b) == 50
+    for x, y in zip(a.scenarios, b.scenarios):
+        assert x.shape == y.shape and np.allclose(x, y), "realisations differ"
+
+
+def test_different_seed_differs():
+    a = sample_demand_scenarios(_Geo(), PROB, Lambda=9.0, n_scenarios=50, seed=1)
+    b = sample_demand_scenarios(_Geo(), PROB, Lambda=9.0, n_scenarios=50, seed=2)
+    assert not np.array_equal(a.counts, b.counts), "different seeds gave identical counts"
+
+
+def test_counts_match_poisson_mean():
+    Lam, H, n = 9.0, 2.0, 4000
+    s = sample_demand_scenarios(_Geo(), PROB, Lambda=Lam, horizon_h=H,
+                                n_scenarios=n, seed=3)
+    got, want = s.counts.mean(), Lam * H
+    assert abs(got - want) < 4 * math.sqrt(want / n), f"mean count {got:.3f} vs {want}"
+    # Poisson: variance == mean
+    assert abs(s.counts.var() - want) < 0.15 * want, "variance far from Poisson"
+
+
+def test_spatial_distribution_follows_prob():
+    s = sample_demand_scenarios(_Geo(), PROB, Lambda=50.0, n_scenarios=800, seed=4)
+    allb = np.concatenate([b for b in s.block_of if b.size])
+    frac = np.array([(allb == i).mean() for i in range(4)])
+    want = np.array([PROB[k] for k in _Geo.short_geoid_list])
+    assert np.max(np.abs(frac - want)) < 0.02, f"spatial mix {frac} vs {want}"
+
+
+def test_points_lie_within_block_radius():
+    s = sample_demand_scenarios(_Geo(), PROB, Lambda=40.0, n_scenarios=100, seed=5)
+    r = math.sqrt(1.0 / math.pi)
+    cent = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=float)
+    for pts, idx in zip(s.scenarios, s.block_of):
+        if not len(pts):
+            continue
+        d = np.linalg.norm(pts - cent[idx], axis=1)
+        assert d.max() <= r + 1e-9, f"point {d.max():.4f} km outside radius {r:.4f}"
+
+
+def test_summarize_mean_and_se():
+    rng = np.random.default_rng(0)
+    x = rng.normal(10.0, 2.0, size=5000)
+    e = summarize(x)
+    assert abs(e.mean - 10.0) < 0.1, e.mean
+    assert abs(e.se - 2.0 / math.sqrt(5000)) < 0.005, e.se
+    lo, hi = e.ci95
+    assert lo < 10.0 < hi
+
+
+def test_separated_from():
+    a = Estimate(10.0, 0.1, 100)
+    b = Estimate(10.05, 0.1, 100)   # within noise
+    c = Estimate(12.0, 0.1, 100)    # clearly apart
+    assert not a.separated_from(b), "should not separate a 0.05 gap at se=0.1"
+    assert a.separated_from(c), "should separate a 2.0 gap at se=0.1"
+
+
+def test_horizon_invariant_catches_the_hct_bug():
+    """The real defect: sim_time=3600 against cycles of 7588/8657/11263 s."""
+    try:
+        check_horizon_covers_cycles(3600, [7588, 8657, 11263], label="HCT FR")
+    except InvariantError as e:
+        assert "0.32" in str(e) or "covers only" in str(e), str(e)
+        return
+    raise AssertionError("invariant failed to catch the truncation bug")
+
+
+def test_horizon_invariant_passes_when_adequate():
+    check_horizon_covers_cycles(43200, [7588, 8657, 11263], label="HCT FR")
+
+
+def test_served_and_throughput_invariants():
+    check_all_demand_served(1000, 995)
+    try:
+        check_all_demand_served(1000, 450)
+    except InvariantError:
+        pass
+    else:
+        raise AssertionError("55% unserved should fail")
+    check_throughput(90, Lambda=9.0, horizon_h=10.0)
+    try:
+        check_throughput(20, Lambda=9.0, horizon_h=10.0)
+    except InvariantError:
+        pass
+    else:
+        raise AssertionError("throughput 20 vs 90 should fail")
+
+
+if __name__ == "__main__":
+    print("CRN / MC error / invariants")
+    for nm, fn in [
+        ("same seed -> identical realisations", test_same_seed_identical_realisations),
+        ("different seed -> differs", test_different_seed_differs),
+        ("counts match Poisson(Lambda*H)", test_counts_match_poisson_mean),
+        ("spatial mix follows prob_dict", test_spatial_distribution_follows_prob),
+        ("points lie inside block radius", test_points_lie_within_block_radius),
+        ("summarize mean/se/ci", test_summarize_mean_and_se),
+        ("separated_from vs noise", test_separated_from),
+        ("horizon invariant catches HCT bug", test_horizon_invariant_catches_the_hct_bug),
+        ("horizon invariant passes when ok", test_horizon_invariant_passes_when_adequate),
+        ("served / throughput invariants", test_served_and_throughput_invariants),
+    ]:
+        check(nm, fn)
+    print()
+    if _fail:
+        print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)
+    print("All passed.")

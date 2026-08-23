@@ -1,0 +1,236 @@
+"""Common random numbers, Monte Carlo error reporting, and simulation invariants.
+
+WHY THIS EXISTS
+---------------
+Each service mode keeps its own simulator, because the modes differ
+structurally: fixed-route riders walk to a stop and ride a loop, on-demand
+riders are collected door-to-door, VCC uses virtual checkpoints, and batching
+uses territories plus dispatch intervals.  A single shared simulator would
+either be a union of special cases or would flatten the very distinctions the
+comparison is about.
+
+But independent simulators drawing independent demand means a difference
+between two modes mixes a real effect with sampling noise.  The fix is not a
+shared simulator -- it is a shared DEMAND REALISATION.  Every mode sees the
+same sampled riders and serves them under its own logic.
+
+The draw is deliberately PARTITION-INDEPENDENT: a pool of demand points over
+the whole region, not per-district counts.  Per-district counts cannot be
+shared, because districts differ by mode.
+
+Usage
+-----
+    scen = sample_demand_scenarios(geodata, prob_dict, Lambda=9.0,
+                                   horizon_h=1.0, n_scenarios=500, seed=42)
+    for s in scen.scenarios:          # each is (n_s, 2) km positions
+        ...                           # mode-specific service logic
+
+    est = summarize(per_scenario_costs)
+    print(est)                        # mean +/- standard error
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+DEFAULT_CRN_SEED = 20260823
+
+
+# --------------------------------------------------------------------------
+# Monte Carlo error reporting
+# --------------------------------------------------------------------------
+
+@dataclass
+class Estimate:
+    """A Monte Carlo estimate with its standard error."""
+    mean: float
+    se: float
+    n: int
+
+    @property
+    def ci95(self) -> tuple:
+        half = 1.959963984540054 * self.se
+        return (self.mean - half, self.mean + half)
+
+    def __str__(self) -> str:
+        return f"{self.mean:.4g} +/- {self.se:.2g} (n={self.n})"
+
+    def separated_from(self, other: "Estimate", n_se: float = 2.0) -> bool:
+        """True when two estimates differ by more than n_se combined standard errors.
+
+        Use this before claiming one mode beats another: a gap smaller than the
+        noise is not a result.
+        """
+        pooled = math.sqrt(self.se ** 2 + other.se ** 2)
+        if pooled <= 0:
+            return self.mean != other.mean
+        return abs(self.mean - other.mean) > n_se * pooled
+
+
+def summarize(values: Sequence[float]) -> Estimate:
+    """Mean and standard error of the mean over scenario replicates."""
+    arr = np.asarray(list(values), dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n = arr.size
+    if n == 0:
+        return Estimate(float("nan"), float("nan"), 0)
+    if n == 1:
+        return Estimate(float(arr[0]), 0.0, 1)
+    return Estimate(float(arr.mean()), float(arr.std(ddof=1) / math.sqrt(n)), int(n))
+
+
+# --------------------------------------------------------------------------
+# Shared demand realisations
+# --------------------------------------------------------------------------
+
+@dataclass
+class DemandScenarios:
+    """Demand realisations shared across service modes.
+
+    scenarios[s] is an (n_s, 2) array of demand positions in km.
+    block_of[s] is an (n_s,) array of block indices each point fell in, so a
+    mode that works at block granularity need not re-derive it.
+    """
+    scenarios: List[np.ndarray]
+    block_of: List[np.ndarray]
+    Lambda: float
+    horizon_h: float
+    seed: int
+    block_ids: List[str]
+
+    def __len__(self) -> int:
+        return len(self.scenarios)
+
+    @property
+    def counts(self) -> np.ndarray:
+        return np.array([len(s) for s in self.scenarios], dtype=int)
+
+
+def sample_demand_scenarios(
+    geodata,
+    prob_dict: Dict[str, float],
+    Lambda: float,
+    horizon_h: float = 1.0,
+    n_scenarios: int = 500,
+    seed: int = DEFAULT_CRN_SEED,
+    block_ids: Optional[Sequence[str]] = None,
+) -> DemandScenarios:
+    """Sample partition-independent demand realisations.
+
+    Each scenario draws N ~ Poisson(Lambda * horizon_h) riders, places each in a
+    block with probability prob_dict[block], and jitters uniformly inside the
+    block's area (approximated as a disc of equal area, centred on the block
+    centroid).
+
+    The same `seed` reproduces the same realisations, so two service modes
+    evaluated against the same DemandScenarios differ only by their service
+    logic -- not by sampling noise.
+    """
+    if Lambda < 0:
+        raise ValueError(f"Lambda must be non-negative, got {Lambda}")
+    if horizon_h <= 0:
+        raise ValueError(f"horizon_h must be positive, got {horizon_h}")
+
+    ids = list(block_ids) if block_ids is not None else list(geodata.short_geoid_list)
+    p = np.array([float(prob_dict.get(b, 0.0)) for b in ids], dtype=float)
+    total = p.sum()
+    if total <= 0:
+        raise ValueError("prob_dict has no mass over the given blocks")
+    p = p / total
+
+    # block centroids (m -> km) and equal-area radii
+    cent = np.array([_pos_km(geodata, b) for b in ids], dtype=float)
+    radii = np.array([math.sqrt(max(float(geodata.get_area(b)), 1e-12) / math.pi)
+                      for b in ids], dtype=float)
+
+    rng = np.random.default_rng(seed)
+    mu = float(Lambda) * float(horizon_h)
+
+    scen: List[np.ndarray] = []
+    blocks: List[np.ndarray] = []
+    for _ in range(int(n_scenarios)):
+        n = int(rng.poisson(mu))
+        if n == 0:
+            scen.append(np.empty((0, 2)))
+            blocks.append(np.empty(0, dtype=int))
+            continue
+        idx = rng.choice(len(ids), size=n, p=p)
+        # uniform inside a disc of the block's area
+        theta = rng.uniform(0.0, 2.0 * math.pi, size=n)
+        r = radii[idx] * np.sqrt(rng.uniform(0.0, 1.0, size=n))
+        pts = cent[idx] + np.column_stack([r * np.cos(theta), r * np.sin(theta)])
+        scen.append(pts)
+        blocks.append(idx)
+
+    return DemandScenarios(scenarios=scen, block_of=blocks, Lambda=float(Lambda),
+                           horizon_h=float(horizon_h), seed=int(seed),
+                           block_ids=ids)
+
+
+def _pos_km(geodata, block_id) -> np.ndarray:
+    for attr in ("get_position", "get_centroid", "get_pos"):
+        fn = getattr(geodata, attr, None)
+        if fn is not None:
+            try:
+                return np.asarray(fn(block_id), dtype=float) / 1000.0
+            except Exception:
+                continue
+    raise AttributeError("geodata exposes no centroid accessor")
+
+
+# --------------------------------------------------------------------------
+# Simulation invariants
+# --------------------------------------------------------------------------
+
+class InvariantError(AssertionError):
+    """A simulation violated a condition that makes its output meaningless."""
+
+
+def check_horizon_covers_cycles(horizon_s: float, cycle_s: Sequence[float],
+                                min_cycles: float = 3.0, label: str = "") -> None:
+    """Fail loudly when the simulated horizon is too short to be meaningful.
+
+    Motivated by a real defect: the HCT fixed-route simulation defaulted to
+    sim_time=3600 s against route cycles of 7588 / 8657 / 11263 s, so it never
+    completed one circuit.  Riders at unreached stops were never served and
+    never recorded, and the reported wait was 4x too low.  The run completed
+    without error and the numbers looked plausible.
+    """
+    worst = max(float(c) for c in cycle_s) if len(cycle_s) else 0.0
+    if worst <= 0:
+        return
+    got = float(horizon_s) / worst
+    if got < min_cycles:
+        raise InvariantError(
+            f"{label or 'simulation'}: horizon {horizon_s:.0f}s covers only "
+            f"{got:.2f} of the longest cycle ({worst:.0f}s); need >= {min_cycles}. "
+            f"Riders at unreached stops are silently dropped.")
+
+
+def check_all_demand_served(n_generated: int, n_served: int,
+                            tol: float = 0.02, label: str = "") -> None:
+    """Fail when a material fraction of generated demand was never served."""
+    if n_generated <= 0:
+        return
+    missed = 1.0 - (float(n_served) / float(n_generated))
+    if missed > tol:
+        raise InvariantError(
+            f"{label or 'simulation'}: {missed:.1%} of generated demand was never "
+            f"served ({n_served}/{n_generated}); metrics are averaged over a "
+            f"biased subset.")
+
+
+def check_throughput(n_served: int, Lambda: float, horizon_h: float,
+                     rel_tol: float = 0.25, label: str = "") -> None:
+    """Served count should track Lambda * horizon."""
+    expected = float(Lambda) * float(horizon_h)
+    if expected <= 0:
+        return
+    rel = abs(float(n_served) - expected) / expected
+    if rel > rel_tol:
+        raise InvariantError(
+            f"{label or 'simulation'}: served {n_served} vs expected "
+            f"{expected:.1f} (Lambda*horizon), off by {rel:.0%}.")
