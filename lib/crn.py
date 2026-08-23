@@ -96,6 +96,8 @@ class DemandScenarios:
     """
     scenarios: List[np.ndarray]
     block_of: List[np.ndarray]
+    # arrival time in hours within [0, horizon_h), same ordering as scenarios[s]
+    times: List[np.ndarray]
     Lambda: float
     horizon_h: float
     seed: int
@@ -103,6 +105,20 @@ class DemandScenarios:
 
     def __len__(self) -> int:
         return len(self.scenarios)
+
+    def window(self, s: int, t0: float, t1: float):
+        """Points of scenario `s` arriving in [t0, t1).
+
+        Lets modes with DIFFERENT dispatch intervals consume the same
+        realisation: a district batching over T takes window(s, 0, T), a
+        fully on-demand mode takes the whole horizon.  Without this, CRN
+        cannot span modes whose time structure differs.
+
+        Returns (positions, block_indices).
+        """
+        t = self.times[s]
+        m = (t >= t0) & (t < t1)
+        return self.scenarios[s][m], self.block_of[s][m]
 
     @property
     def counts(self) -> np.ndarray:
@@ -151,23 +167,30 @@ def sample_demand_scenarios(
 
     scen: List[np.ndarray] = []
     blocks: List[np.ndarray] = []
+    times: List[np.ndarray] = []
     for _ in range(int(n_scenarios)):
         n = int(rng.poisson(mu))
         if n == 0:
             scen.append(np.empty((0, 2)))
             blocks.append(np.empty(0, dtype=int))
+            times.append(np.empty(0))
             continue
         idx = rng.choice(len(ids), size=n, p=p)
         # uniform inside a disc of the block's area
         theta = rng.uniform(0.0, 2.0 * math.pi, size=n)
         r = radii[idx] * np.sqrt(rng.uniform(0.0, 1.0, size=n))
         pts = cent[idx] + np.column_stack([r * np.cos(theta), r * np.sin(theta)])
+        # Arrival times: uniform over the horizon, which is the conditional
+        # distribution of Poisson arrival times given the count.  Sorted so a
+        # mode can scan windows in order.
+        t = np.sort(rng.uniform(0.0, horizon_h, size=n))
         scen.append(pts)
         blocks.append(idx)
+        times.append(t)
 
-    return DemandScenarios(scenarios=scen, block_of=blocks, Lambda=float(Lambda),
-                           horizon_h=float(horizon_h), seed=int(seed),
-                           block_ids=ids)
+    return DemandScenarios(scenarios=scen, block_of=blocks, times=times,
+                           Lambda=float(Lambda), horizon_h=float(horizon_h),
+                           seed=int(seed), block_ids=ids)
 
 
 def _pos_km(geodata, block_id) -> np.ndarray:

@@ -78,6 +78,42 @@ def test_points_lie_within_block_radius():
         assert d.max() <= r + 1e-9, f"point {d.max():.4f} km outside radius {r:.4f}"
 
 
+def test_times_within_horizon_and_sorted():
+    s = sample_demand_scenarios(_Geo(), PROB, Lambda=20.0, horizon_h=2.5,
+                                n_scenarios=200, seed=11)
+    for t, pts in zip(s.times, s.scenarios):
+        assert len(t) == len(pts), "times/points length mismatch"
+        if len(t):
+            assert t.min() >= 0.0 and t.max() < 2.5, f"time out of horizon: {t.min()},{t.max()}"
+            assert np.all(np.diff(t) >= 0), "times not sorted"
+
+
+def test_window_subsets_correctly():
+    """A window must return exactly the points arriving inside it."""
+    s = sample_demand_scenarios(_Geo(), PROB, Lambda=40.0, horizon_h=4.0,
+                                n_scenarios=60, seed=12)
+    for i in range(len(s)):
+        pts, blk = s.window(i, 1.0, 2.0)
+        t = s.times[i]
+        want = ((t >= 1.0) & (t < 2.0)).sum()
+        assert len(pts) == want == len(blk), f"window {len(pts)} vs expected {want}"
+    # windows must partition the horizon
+    for i in range(len(s)):
+        a = len(s.window(i, 0.0, 2.0)[0]); b = len(s.window(i, 2.0, 4.0)[0])
+        assert a + b == len(s.scenarios[i]), "windows do not partition"
+
+
+def test_window_count_scales_with_width():
+    """Expected count in a window of width w is Lambda*w."""
+    Lam, H, n = 30.0, 4.0, 1500
+    s = sample_demand_scenarios(_Geo(), PROB, Lambda=Lam, horizon_h=H,
+                                n_scenarios=n, seed=13)
+    for w in (0.5, 1.0, 2.0):
+        got = np.mean([len(s.window(i, 0.0, w)[0]) for i in range(len(s))])
+        want = Lam * w
+        assert abs(got - want) < 4 * math.sqrt(want / n) + 0.05, f"w={w}: {got:.3f} vs {want}"
+
+
 def test_summarize_mean_and_se():
     rng = np.random.default_rng(0)
     x = rng.normal(10.0, 2.0, size=5000)
@@ -135,6 +171,9 @@ if __name__ == "__main__":
         ("counts match Poisson(Lambda*H)", test_counts_match_poisson_mean),
         ("spatial mix follows prob_dict", test_spatial_distribution_follows_prob),
         ("points lie inside block radius", test_points_lie_within_block_radius),
+        ("times in horizon and sorted", test_times_within_horizon_and_sorted),
+        ("window subsets correctly", test_window_subsets_correctly),
+        ("window count scales with width", test_window_count_scales_with_width),
         ("summarize mean/se/ci", test_summarize_mean_and_se),
         ("separated_from vs noise", test_separated_from),
         ("horizon invariant catches HCT bug", test_horizon_invariant_catches_the_hct_bug),

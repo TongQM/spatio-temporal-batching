@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from lib.constants import DEFAULT_FLEET_COST_RATE, TSP_TRAVEL_DISCOUNT
+from lib.crn import DemandScenarios, summarize
 
 BETA = 0.7120          # BHH constant
 VEHICLE_SPEED_KMH = 30.0   # assumed shuttle speed for fleet/transit-time estimates
@@ -89,6 +90,14 @@ class EvaluationResult:
     user_cost: float
     total_cost: float
 
+    # --- Monte Carlo error (optional; defaulted, so must stay last) ---
+    # Populated when the evaluator retains per-scenario replicates.  Without
+    # these, a gap between two modes cannot be distinguished from sampling
+    # noise; use crn.Estimate.separated_from() before claiming one mode wins.
+    provider_cost_se: float = 0.0
+    in_district_cost_se: float = 0.0
+    n_scenarios: int = 0
+
     def to_dict(self) -> dict:
         return {
             "name": self.name,
@@ -106,6 +115,9 @@ class EvaluationResult:
                 "odd_cost":              round(self.odd_cost, 6),
                 "fleet_size":            round(self.fleet_size, 4),
                 "raw_fleet_size":        int(self.raw_fleet_size),
+                "provider_cost_se":      float(self.provider_cost_se),
+                "in_district_cost_se":   float(self.in_district_cost_se),
+                "n_scenarios":           int(self.n_scenarios),
                 "avg_dispatch_interval_h": round(self.avg_dispatch_interval, 6),
                 "provider_cost":         round(self.provider_cost, 6),
             },
@@ -326,6 +338,7 @@ def simulate_design(
     tour_km_overrides: Optional[Dict[str, float]] = None,
     n_scenarios: int = 500,
     resolution: int = 100,
+    demand_scenarios: Optional[DemandScenarios] = None,
 ) -> EvaluationResult:
     """
     Continuous-space Monte Carlo evaluation.
@@ -436,40 +449,70 @@ def simulate_design(
             F_dist[d] = J_function(omega_max)
 
     # --- Monte Carlo: sample demand points, compute NN-TSP tours ---
-    rng = np.random.default_rng(42)
-    mu = Lambda * T_dist * p_dist  # expected demand per district (D,)
+    # When `demand_scenarios` is supplied, every service mode is scored against
+    # the SAME realised riders (common random numbers), so a difference between
+    # two modes reflects their service logic rather than sampling noise.  Each
+    # district takes the window [0, T_d) of the shared realisation, because
+    # dispatch intervals differ by district and by mode.
+    if demand_scenarios is not None:
+        n_scenarios = len(demand_scenarios)
+        tour_km_scenarios = np.zeros((n_scenarios, n_districts))
+        blk_to_dist = block_district  # block index -> district index (-1 = none)
+        for s_i in range(n_scenarios):
+            for d in range(n_districts):
+                root_id = block_ids[roots[d]]
+                if tour_km_overrides and root_id in tour_km_overrides:
+                    tour_km_scenarios[s_i, d] = tour_km_overrides[root_id]
+                    continue
+                pts, blk = demand_scenarios.window(s_i, 0.0, float(T_dist[d]))
+                if len(pts) == 0:
+                    continue
+                sel = pts[blk_to_dist[blk] == d]
+                if len(sel) == 0:
+                    continue
+                tour_km_scenarios[s_i, d] = _nn_tsp_length(depot_pos, sel)
+    else:
+        rng = np.random.default_rng(42)
+        mu = Lambda * T_dist * p_dist  # expected demand per district (D,)
 
-    n_demand = rng.poisson(
-        lam=np.broadcast_to(mu, (n_scenarios, n_districts)).copy(),
-    )  # (S, D)
+        n_demand = rng.poisson(
+            lam=np.broadcast_to(mu, (n_scenarios, n_districts)).copy(),
+        )  # (S, D)
 
-    tour_km_scenarios = np.zeros((n_scenarios, n_districts))
+        tour_km_scenarios = np.zeros((n_scenarios, n_districts))
 
-    for d in range(n_districts):
-        root_id = block_ids[roots[d]]
-        # Skip Monte Carlo if tour is overridden (e.g. fixed-route designs)
-        if tour_km_overrides and root_id in tour_km_overrides:
-            tour_km_scenarios[:, d] = tour_km_overrides[root_id]
-            continue
-
-        cell_idx, cell_pos, cell_prob = district_cells[d]
-        if len(cell_idx) == 0:
-            continue
-
-        for s in range(n_scenarios):
-            n_d = int(n_demand[s, d])
-            if n_d == 0:
+        for d in range(n_districts):
+            root_id = block_ids[roots[d]]
+            # Skip Monte Carlo if tour is overridden (e.g. fixed-route designs)
+            if tour_km_overrides and root_id in tour_km_overrides:
+                tour_km_scenarios[:, d] = tour_km_overrides[root_id]
                 continue
-            # Sample demand-point locations from the district density
-            sampled = rng.choice(len(cell_idx), size=n_d, p=cell_prob)
-            points = cell_pos[sampled].copy()
-            # Uniform jitter within cell for continuous sampling
-            points[:, 0] += rng.uniform(-0.5 * cell_dx, 0.5 * cell_dx, size=n_d)
-            points[:, 1] += rng.uniform(-0.5 * cell_dy, 0.5 * cell_dy, size=n_d)
-            # NN-TSP tour through realised demand points
-            tour_km_scenarios[s, d] = _nn_tsp_length(depot_pos, points)
+
+            cell_idx, cell_pos, cell_prob = district_cells[d]
+            if len(cell_idx) == 0:
+                continue
+
+            for s in range(n_scenarios):
+                n_d = int(n_demand[s, d])
+                if n_d == 0:
+                    continue
+                # Sample demand-point locations from the district density
+                sampled = rng.choice(len(cell_idx), size=n_d, p=cell_prob)
+                points = cell_pos[sampled].copy()
+                # Uniform jitter within cell for continuous sampling
+                points[:, 0] += rng.uniform(-0.5 * cell_dx, 0.5 * cell_dx, size=n_d)
+                points[:, 1] += rng.uniform(-0.5 * cell_dy, 0.5 * cell_dy, size=n_d)
+                # NN-TSP tour through realised demand points
+                tour_km_scenarios[s, d] = _nn_tsp_length(depot_pos, points)
 
     avg_tour_km = tour_km_scenarios.mean(axis=0)  # (D,)
+
+    # Per-scenario replicates of the stochastic cost component.  Only the tour
+    # length varies across scenarios; linehaul / ODD / T are design constants.
+    _in_district_per_scen = (
+        tour_km_scenarios / (discount * T_dist)[None, :] * p_dist[None, :]
+    ).sum(axis=1)
+    _in_district_est = summarize(_in_district_per_scen)
 
     # --- Aggregate costs (demand-weighted) ---
     total_prob = max(float(p_dist.sum()), 1e-12)
@@ -518,6 +561,9 @@ def simulate_design(
         total_travel_cost=total_travel_cost,
         fleet_size=fleet_size,
         raw_fleet_size=raw_fleet_size,
+        provider_cost_se=_in_district_est.se,
+        in_district_cost_se=_in_district_est.se,
+        n_scenarios=_in_district_est.n,
         avg_dispatch_interval=avg_dispatch_interval,
         odd_cost=odd_cost,
         provider_cost=provider_cost,
