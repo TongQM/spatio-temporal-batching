@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 import argparse
 from typing import Dict, List, Tuple
 import numpy as np
@@ -30,6 +31,7 @@ from lib.algorithm import Partition
 from lib.data import RouteData
 from lib.evaluate import Evaluate
 from lib.constants import TSP_TRAVEL_DISCOUNT
+from lib.fleet_sizing import optimal_fleet_from_moments
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from shapely.geometry import LineString
@@ -73,7 +75,8 @@ def _district_blocks(assignment: np.ndarray, block_ids: List[str], root_id: str)
     return res
 
 
-def evaluate_design(partition: Partition, assignment: np.ndarray, prob_dict, Omega_dict):
+def evaluate_design(partition: Partition, assignment: np.ndarray, prob_dict, Omega_dict,
+                    arrival_rate: float):
     # Determine a reasonable depot for this partition
     # First, identify root ids from current assignment
     block_ids = partition.short_geoid_list
@@ -86,7 +89,9 @@ def evaluate_design(partition: Partition, assignment: np.ndarray, prob_dict, Ome
     depot_id = partition.optimize_depot_location(assignment, roots, prob_dict)
     obj, district_info = partition.evaluate_partition_objective(
         assignment, depot_id, prob_dict,
-        Lambda=1.0, wr=0.0, wv=10.0, beta=0.7120,
+        # Lambda MUST match the evaluator's rate; a mismatch designs for one
+        # demand regime and measures performance in another.
+        Lambda=arrival_rate, wr=None, wv=None, beta=0.7120,
         Omega_dict=Omega_dict, J_function=J_function
     )
     # Summaries
@@ -157,18 +162,40 @@ def _evaluate_fixed_route_full(geodata, prob: Dict[str, float], epsilon_km: floa
     # Treat linehaul as 0 (no depot shuttling) and compute an aggregate travel rate
     # from total route distance over total cycle time across routes.
     # Use Evaluate to gather route lengths and travel times without simulation side-effects.
+    fr_fleet = None
+    fr_fleet_continuous = None
     try:
         fr_eval_basic = ev.evaluate_fixed_route(prob_dict=prob, simulate=False)
         # route_lengths are in projected meters (EPSG:2163), travel_times in seconds
         route_lengths_m = fr_eval_basic.get('route_lengths', {})
         route_times_s = fr_eval_basic.get('travel_times', {})
-        # Sum per-route speeds: Σ (length_i/time_i) in km/h
+        # Amortized vehicle-distance supplied per hour: Sum_i (length_i / cycle_time_i)
+        # [km/h].  This is a distance RATE, not a speed: a vehicle running route i
+        # continuously supplies length_i/cycle_time_i vehicle-km each hour.
         provider_travel_kmph = 0.0
         for rname, length_m in route_lengths_m.items():
             secs = float(route_times_s.get(rname, 0.0))
             if secs > 0:
                 kmph = (float(length_m) / 1000.0) / (secs / 3600.0)
                 provider_travel_kmph += kmph
+        # Effective fleet for the incumbent fixed-route service.
+        #
+        # cycle_time_i (sum of SecondsToNextStop) IS the time to traverse
+        # route i, so one vehicle per route sustains the published headway:
+        # cont_i = drive_time_i / cycle_time_i = 1 by construction.
+        #
+        # Do NOT recompute drive_time_i from the GLOBAL mean vehicle speed --
+        # that speed is the mean of the per-route speeds, so routes faster
+        # than the mean spuriously exceed 1.0 and round up.  (East Pittsburgh
+        # runs at 19.38 km/h vs a 18.71 mean, giving cont = 1.036 -> ceil 2,
+        # and a bogus fleet of 4 for a 3-route service.)
+        fr_fleet = 0
+        fr_fleet_continuous = 0.0
+        for rname, length_m in route_lengths_m.items():
+            secs = float(route_times_s.get(rname, 0.0))
+            if secs > 0 and float(length_m) > 0:
+                fr_fleet_continuous += 1.0
+                fr_fleet += 1
     except Exception:
         provider_travel_kmph = None
 
@@ -208,11 +235,15 @@ def _evaluate_fixed_route_full(geodata, prob: Dict[str, float], epsilon_km: floa
             'linehaul_kmph': 0.0 if provider_travel_kmph is not None else None,
             'travel_kmph': provider_travel_kmph,
             'odd_cost': provider_odd_cost,
+            'fleet_vehicles': fr_fleet,
+            'fleet_continuous': fr_fleet_continuous,
         },
         'worst': {
             'linehaul_kmph': 0.0 if provider_travel_kmph is not None else None,
             'travel_kmph': provider_travel_kmph,
             'odd_cost': provider_odd_cost,
+            'fleet_vehicles': fr_fleet,
+            'fleet_continuous': fr_fleet_continuous,
         }
     }
 
@@ -319,6 +350,8 @@ def _evaluate_tsp_partition(
     worst_case: bool = True,
     max_dispatch_interval: float = 24.0,
     override_T_by_partition: Dict[str, float] | None = None,
+    chance_eps: float = 0.05,
+    vehicle_capacity: float = 12.0,
     epsilon_km: float | None = None,
 ) -> Dict:
     """
@@ -414,8 +447,41 @@ def _evaluate_tsp_partition(
             # do not average by rider count.
             rider_worst_user_h = T + (dr_min / wv) + (dist_interval_service / wv)
 
+            # Fleet sizing per Proposition thm:fleet_lb / appendix:evalPhi step 3.
+            #
+            # NOTE ON NAMING: the value returned by _CQCP_benders and stored as
+            # 'dispatch_interval' is C_i = T_i/V_i (the per-vehicle subinterval),
+            # NOT the dispatch interval T_i.  The binary search below recovers
+            # V_i, and the true interval is T_i = C_i * V_i.
+            C_i = T
+            K_i_lh = 2.0 * dr_min                      # round-trip depot-district
+            mass_i = float(dres.get('district_prob', district_mass))
+            sqrt_int_i = float(dres.get('district_prob_sqrt', 0.0))
+            V_i, T_i_true, fleet_info = optimal_fleet_from_moments(
+                C_star=C_i, K_i=K_i_lh, mass=mass_i, sqrt_integral=sqrt_int_i,
+                Lambda=overall_arrival_rate, beta=0.7120, speed=wv,
+                eps=chance_eps, Q=vehicle_capacity,
+            )
+            if fleet_info.get('capacity_binding'):
+                print(f"[WARN] capacity chance constraint BINDS for district {root}: "
+                      f"C_i={C_i:.3f} > cap_bound={fleet_info['cap_bound']:.3f} "
+                      f"(Q={vehicle_capacity}, eps={chance_eps}). "
+                      f"sections/HCT_Case.tex asserts capacity is non-binding -- recheck.")
+            fleet_vehicles = V_i
+            # Retain the utilisation proxy for comparison with the baselines,
+            # which use lib/baselines/base.py::_effective_fleet_size.
+            drive_time_h = dist_interval_provider_total / wv if wv > 0 else 0.0
+            fleet_continuous = (drive_time_h / C_i) if C_i > 0 else 0.0
+
             per_district[root] = {
-                'dispatch_interval_h': T,
+                'dispatch_interval_h': T,          # == C_i = T_i/V_i (see note above)
+                'C_i_per_vehicle_h': C_i,
+                'T_i_true_h': T_i_true,               # C_i * V_i
+                'fleet_vehicles': fleet_vehicles,
+                'fleet_continuous': fleet_continuous,
+                'fleet_capacity_binding': bool(fleet_info.get('capacity_binding', False)),
+                'q_bar': fleet_info.get('q_bar'),
+                'tour_km_per_dispatch': dist_interval_provider_total,
                 'rider_wait_h': wait_per_rider_h,
                 'rider_transit_h': transit_time_per_rider_h,
                 'rider_worst_user_h': rider_worst_user_h,
@@ -433,6 +499,8 @@ def _evaluate_tsp_partition(
         provider_linehaul = sum(per_district[r]['provider_linehaul_kmph'] for r in center_list)
         provider_odd = sum(per_district[r]['provider_odd_cost'] for r in center_list)
         provider_travel = sum(per_district[r]['provider_travel_kmph'] for r in center_list)
+        fleet_total = sum(per_district[r]['fleet_vehicles'] for r in center_list)
+        fleet_total_continuous = sum(per_district[r]['fleet_continuous'] for r in center_list)
         # Aggregate across districts: mass-weighted means for averages, max for worst-user
         worst_user_max = max(per_district[r]['rider_worst_user_h'] for r in center_list) if center_list else 0.0
         return per_district, {
@@ -445,6 +513,8 @@ def _evaluate_tsp_partition(
             'provider_linehaul_kmph': provider_linehaul,
             'provider_odd_cost': provider_odd,
             'provider_travel_kmph': provider_travel,
+            'fleet_vehicles': fleet_total,
+            'fleet_continuous': fleet_total_continuous,
         }
 
     # Worst-case (let T be re-optimized under worst-P)
@@ -483,7 +553,9 @@ def _evaluate_tsp_partition(
 
 def run(method: str, num_districts: int, visualize_baseline: bool = False, max_iters: int = 200,
         overall_arrival_rate: float = 1000.0, max_dispatch_cap: float = 1.5, epsilon_km_arg: float | None = None,
-        demand_source: str = 'population'):
+        demand_source: str = 'population', no_odd: bool = False,
+        chance_eps: float = 0.05, vehicle_capacity: float = 12.0,
+        rs_restarts: int = 5, rs_seed: int = 0):
     geodata = load_geodata()
     # Set speeds (km/h). Defaults: wr=5.04 km/h (1.4 m/s), wv=18.7108 km/h.
     # Use constants by default to match notebook; toggle compute_from_routes=True to recompute.
@@ -499,16 +571,26 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
         prob = load_probability_from_commuting(geodata)
     else:
         prob = load_probability_from_population(geodata)
-    Omega = load_real_odd()
+    # ODD is an optional deployment constraint, not part of the core model.
+    # --no-odd drops it entirely; algorithm.py treats an empty Omega_dict as
+    # zero ODD for every district.
+    # Chance-constraint parameters are read off geodata by BOTH the optimizer
+    # (lib/algorithm.py) and the evaluator (lib/evaluate.py), which duplicate the
+    # same Newton solve for C_i.  Setting them here keeps the two in agreement.
+    geodata.chance_eps = chance_eps
+    geodata.vehicle_capacity = vehicle_capacity
+
+    Omega = {} if no_odd else load_real_odd()
     # Wasserstein radius (km): user-provided or average block diameter (km)
     epsilon_km = epsilon_km_arg if epsilon_km_arg is not None else _avg_block_diameter_km(geodata)
 
     # Baseline assignment from routes
     base_assign_small, centers = load_baseline_assignment(geodata, visualize=visualize_baseline)
 
-    part = Partition(geodata, num_districts=num_districts, prob_dict=prob, epsilon=epsilon_km)
+    part = Partition(geodata, num_districts=num_districts, prob_dict=prob, epsilon=epsilon_km,
+                     chance_eps=chance_eps, vehicle_capacity=vehicle_capacity)
     base_assign = expand_to_square(part, base_assign_small, centers)
-    base_metrics = evaluate_design(part, base_assign, prob, Omega)
+    base_metrics = evaluate_design(part, base_assign, prob, Omega, arrival_rate=overall_arrival_rate)
 
     # Optimized design
     district_info = None  # ensure defined for both branches
@@ -516,7 +598,7 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
         result = part.benders_decomposition(
             max_iterations=50, tolerance=1e-3, verbose=True,
             Omega_dict=Omega, J_function=J_function,
-            Lambda=1.0, wr=0.0, wv=10.0, beta=0.7120
+            Lambda=overall_arrival_rate, wr=None, wv=None, beta=0.7120
         )
         # Support both dict and tuple legacy returns
         if isinstance(result, dict):
@@ -532,11 +614,11 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
             raise RuntimeError('LBBD did not return a partition')
         if opt_depot is None:
             # fallback evaluation to compute depot
-            metrics = evaluate_design(part, opt_assign, prob, Omega)
+            metrics = evaluate_design(part, opt_assign, prob, Omega, arrival_rate=overall_arrival_rate)
             opt_depot = metrics['depot']
         else:
             obj, district_info2 = part.evaluate_partition_objective(
-                opt_assign, opt_depot, prob, 1.0, 1.0, 10.0, 0.7120, Omega, J_function
+                opt_assign, opt_depot, prob, overall_arrival_rate, None, None, 0.7120, Omega, J_function
             )
             district_info = district_info or district_info2
             metrics = {
@@ -552,17 +634,32 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
             opt_assign, _opt_roots_rel = part.relocate_roots_to_depot_closest(opt_assign, opt_depot)
             # Recompute district_info with relocated roots so T* maps correctly by root id
             obj_post, district_info_post = part.evaluate_partition_objective(
-                opt_assign, opt_depot, prob, 1.0, 1.0, 10.0, 0.7120, Omega, J_function
+                opt_assign, opt_depot, prob, overall_arrival_rate, None, None, 0.7120, Omega, J_function
             )
             district_info = district_info_post
             metrics['obj'] = float(obj_post)
         except Exception:
             pass
     else:
-        depot, roots, assign, obj_val, rs_district_info = part.random_search(
-            max_iters=max_iters, prob_dict=prob, Lambda=1.0, wr=0.0, wv=10.0, beta=0.7120,
-            Omega_dict=Omega, J_function=J_function
-        )
+        # Best-of-N restarts.  random_search draws its initial depot and roots
+        # from the global numpy RNG, and lands in different local optima run to
+        # run (observed: two distinct designs differing by one district root,
+        # ~5% apart in rider time).  Seed each restart so the result is
+        # reproducible, and keep the best objective.
+        _best = None
+        for _r in range(rs_restarts):
+            np.random.seed(rs_seed + _r)
+            _res = part.random_search(
+                max_iters=max_iters, prob_dict=prob, Lambda=overall_arrival_rate,
+                wr=None, wv=None, beta=0.7120,
+                Omega_dict=Omega, J_function=J_function
+            )
+            _obj = float(_res[3])
+            print(f"[RS] restart {_r + 1}/{rs_restarts} (seed={rs_seed + _r}): obj={_obj:.6f}")
+            if _best is None or _obj < _best[3]:
+                _best = (_res[0], _res[1], _res[2], _obj, _res[4])
+        depot, roots, assign, obj_val, rs_district_info = _best
+        print(f"[RS] best of {rs_restarts}: obj={obj_val:.6f}")
         opt_assign = assign
         district_info = rs_district_info
         metrics = {
@@ -604,7 +701,7 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
     try:
         _obj_base, _district_info_base = part.evaluate_partition_objective(
             base_assign, base_depot, prob,
-            Lambda=1.0, wr=0.0, wv=10.0, beta=0.7120,
+            Lambda=overall_arrival_rate, wr=None, wv=None, beta=0.7120,
             Omega_dict=Omega, J_function=J_function
         )
         T_override_base = {str(info[1]): float(info[4]) for info in _district_info_base}
@@ -614,12 +711,16 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
     tsp_base_unconstrained = _evaluate_tsp_partition(
         geodata, base_assign, base_roots, prob, Omega, base_depot,
         overall_arrival_rate=overall_arrival_rate,
+        chance_eps=chance_eps,
+        vehicle_capacity=vehicle_capacity,
         worst_case=True, max_dispatch_interval=24.0,
         override_T_by_partition=T_override_base, epsilon_km=epsilon_km,
     )
     tsp_base_constrained = _evaluate_tsp_partition(
         geodata, base_assign, base_roots, prob, Omega, base_depot,
         overall_arrival_rate=overall_arrival_rate,
+        chance_eps=chance_eps,
+        vehicle_capacity=vehicle_capacity,
         worst_case=True, max_dispatch_interval=max_dispatch_cap,
         override_T_by_partition=T_override_base, epsilon_km=epsilon_km,
     )
@@ -643,12 +744,16 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
     tsp_opt_unconstrained = _evaluate_tsp_partition(
         geodata, opt_assign, opt_roots, prob, Omega, opt_depot,
         overall_arrival_rate=overall_arrival_rate,
+        chance_eps=chance_eps,
+        vehicle_capacity=vehicle_capacity,
         worst_case=True, max_dispatch_interval=24.0,
         override_T_by_partition=T_override, epsilon_km=epsilon_km,
     )
     tsp_opt_constrained = _evaluate_tsp_partition(
         geodata, opt_assign, opt_roots, prob, Omega, opt_depot,
         overall_arrival_rate=overall_arrival_rate,
+        chance_eps=chance_eps,
+        vehicle_capacity=vehicle_capacity,
         worst_case=True, max_dispatch_interval=max_dispatch_cap,
         override_T_by_partition=T_override, epsilon_km=epsilon_km,
     )
@@ -885,10 +990,28 @@ def main():
     ap.add_argument('--Tmax', type=float, default=1.5, help='Constrained dispatch subinterval cap (hours)')
     ap.add_argument('--epsilon-km', type=float, default=None, help='Wasserstein radius in km (default: avg block diameter)')
     ap.add_argument('--demand-source', choices=['population', 'commuting'], default='population', help='Nominal mass source')
+    ap.add_argument('--no-odd', action='store_true', help='Disable ODD costs entirely (de-CAV runs)')
+    ap.add_argument('--rs-restarts', type=int, default=5,
+                    help='Number of seeded random-search restarts; the best objective is kept. '
+                         'RS lands in different local optima run to run, so a single draw is '
+                         'not reproducible.')
+    ap.add_argument('--rs-seed', type=int, default=0,
+                    help='Base RNG seed; restart r uses seed rs_seed + r.')
+    ap.add_argument('--chance-eps', type=float, default=0.05,
+                    help='Chance-constraint violation level for fleet sizing (Prop. thm:fleet_lb). '
+                         'NOT the Wasserstein radius. The manuscript states no numeric value; '
+                         '0.05 is a default chosen here, not taken from the paper.')
+    ap.add_argument('--vehicle-capacity', type=float, default=12.0,
+                    help='Vehicle capacity Q for the capacity chance constraint P(N_i<=Q)>=1-eps. '
+                         'PLACEHOLDER: the manuscript states no numeric capacity. 12 is a typical '
+                         'paratransit cutaway van; confirm against HCT fleet records. Do NOT set '
+                         'this to inf -- that deletes the constraint instead of testing it.')
     args = ap.parse_args()
     run(args.method, args.districts, args.visualize_baseline, args.iters,
         overall_arrival_rate=args.arrival_rate, max_dispatch_cap=args.Tmax, epsilon_km_arg=args.epsilon_km,
-        demand_source=args.demand_source)
+        demand_source=args.demand_source, no_odd=args.no_odd,
+        chance_eps=args.chance_eps, vehicle_capacity=args.vehicle_capacity,
+        rs_restarts=args.rs_restarts, rs_seed=args.rs_seed)
 
 
 if __name__ == '__main__':

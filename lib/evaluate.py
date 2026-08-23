@@ -8,6 +8,7 @@ from shapely.geometry import LineString, Point
 
 from lib.data import GeoData, RouteData
 from lib.constants import TSP_TRAVEL_DISCOUNT
+from lib.fleet_sizing import lambda_bar
 
 '''
 Compare the costs incurred by different entities using different partitions plus operations.
@@ -543,6 +544,20 @@ class Evaluate:
                     ci_star = ci_new
                     break
                 ci_star = ci_new
+            # --- appendix:evalPhi step 2: capacity chance constraint --------
+            # NOTE: this Newton solve DUPLICATES lib/algorithm.py::_CQCP_benders.
+            # The clip must be applied in BOTH or the optimizer and the evaluator
+            # silently disagree about C_i.  See the comment there for why V_i
+            # cannot relax this constraint.
+            _ceps = getattr(self.geodata, 'chance_eps', None)
+            _cap = getattr(self.geodata, 'vehicle_capacity', None)
+            if (_ceps is not None and _cap is not None
+                    and overall_arrival_rate and district_prob > 0):
+                _cap_bound = lambda_bar(_cap, _ceps) / (overall_arrival_rate * district_prob)
+                if ci_star ** 2 > _cap_bound:
+                    ci_star = math.sqrt(max(_cap_bound, 1e-12))
+            # ----------------------------------------------------------------
+
             interval = ci_star ** 2
 
         mean_wait_time_per_interval_per_rider = interval / 2

@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 from lib.data import GeoData
 from lib.constants import TSP_TRAVEL_DISCOUNT
+from lib.fleet_sizing import lambda_bar
 import logging
 import concurrent.futures
 from functools import partial
@@ -13,7 +14,8 @@ import multiprocessing as mp
 
 
 class Partition:
-    def __init__(self, geodata: GeoData, num_districts, prob_dict, epsilon=0.0001):
+    def __init__(self, geodata: GeoData, num_districts, prob_dict, epsilon=0.0001,
+                 chance_eps: float = 0.05, vehicle_capacity: float = 12.0):
         """
         Initialize the Partition object.
 
@@ -26,7 +28,11 @@ class Partition:
         self.short_geoid_list = geodata.short_geoid_list
         self.num_districts = num_districts
         self.prob_dict = prob_dict
-        self.epsilon = epsilon
+        self.epsilon = epsilon          # Wasserstein radius (NOT the chance level)
+        # Chance-constraint parameters for fleet sizing (Prop. thm:fleet_lb).
+        # chance_eps is the violation probability; it is unrelated to `epsilon`.
+        self.chance_eps = chance_eps
+        self.vehicle_capacity = vehicle_capacity
         
         # Precompute and cache distance matrix for all blocks (expensive operation)
         print("Precomputing distance matrix for CQCP subproblems...")
@@ -495,6 +501,28 @@ class Partition:
                 if abs(ci_new - ci_star) < 1e-10:
                     break
                 ci_star = ci_new
+
+        # --- appendix:evalPhi step 2: capacity chance constraint ---------------
+        # The capacity constraint P(N_i <= Q) >= 1-eps bounds C_i = T_i/V_i ALONE:
+        # per-vehicle load is lambda_i = Lambda * C_i * mass, in which V_i cancels
+        # (V vehicles staggered over T_i give headway C_i, so each dispatch still
+        # collects one headway of arrivals).  Fleet size therefore cannot relax it
+        # -- only a shorter headway can.  Since g_bar is U-shaped in ci = sqrt(C_i),
+        # the constrained optimum sits on the boundary when the unconstrained
+        # minimiser exceeds it, so we clip.  The return-time constraint DOES depend
+        # on T_i = C_i*V_i and is handled separately by binary search over V_i.
+        _chance_eps = getattr(self, 'chance_eps', None)
+        _capacity = getattr(self, 'vehicle_capacity', None)
+        _capacity_clipped = False
+        if (_chance_eps is not None and _capacity is not None
+                and Lambda is not None and Lambda > 0):
+            _district_mass = float(np.sum(x_star * z_assignment))
+            if _district_mass > 0:
+                _cap_bound = lambda_bar(_capacity, _chance_eps) / (Lambda * _district_mass)
+                if ci_star**2 > _cap_bound:
+                    ci_star = np.sqrt(max(_cap_bound, 1e-12))
+                    _capacity_clipped = True
+        # ----------------------------------------------------------------------
 
         C_star = ci_star**2
         best_obj = g_bar_objective(ci_star)
