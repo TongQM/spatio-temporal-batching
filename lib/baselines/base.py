@@ -510,16 +510,26 @@ def simulate_design(
     # Per-scenario replicates of the stochastic cost component.  Only the tour
     # length varies across scenarios; linehaul / ODD / T are design constants.
     _in_district_per_scen = (
-        tour_km_scenarios / (discount * T_dist)[None, :] * p_dist[None, :]
+        tour_km_scenarios / (discount * T_dist)[None, :]
     ).sum(axis=1)
     _in_district_est = summarize(_in_district_per_scen)
 
-    # --- Aggregate costs (demand-weighted) ---
+    # --- Aggregate costs ---
+    # PROVIDER quantities are TOTALS across the region: what the whole fleet
+    # supplies per hour.  They are NOT demand-weighted.  Weighting them by
+    # p_dist made this evaluator report a per-unit-demand figure while
+    # fully_od, vcc, carlsson and fr_detour all report totals, so the joint
+    # methods' provider cost was understated by roughly the district count
+    # relative to every mode they were compared against.  acc_fleet below was
+    # already a plain sum, so the file was internally inconsistent as well.
+    #
+    # USER quantities stay demand-weighted and are divided by total_prob, since
+    # they are averages over users rather than totals over the region.
     total_prob = max(float(p_dist.sum()), 1e-12)
 
-    acc_linehaul    = float((K_dist / T_dist * p_dist).sum())
-    acc_in_district = float((avg_tour_km / (discount * T_dist) * p_dist).sum())
-    acc_odd         = float((F_dist / T_dist * p_dist).sum())
+    acc_linehaul    = float((K_dist / T_dist).sum())
+    acc_in_district = float((avg_tour_km / (discount * T_dist)).sum())
+    acc_odd         = float((F_dist / T_dist).sum())
     acc_fleet       = float((avg_tour_km / (VEHICLE_SPEED_KMH * T_dist)).sum())
     raw_fleet_size  = int(sum(
         _effective_fleet_size(float(avg_tour_km[d]), float(T_dist[d]))
