@@ -12,6 +12,7 @@ import numpy as np
 
 from lib.constants import DEFAULT_FLEET_COST_RATE, TSP_TRAVEL_DISCOUNT
 from lib.crn import DemandScenarios, summarize
+from lib.fleet_sizing import optimal_fleet_from_moments
 
 BETA = 0.7120          # BHH constant
 VEHICLE_SPEED_KMH = 30.0   # assumed shuttle speed for fleet/transit-time estimates
@@ -314,9 +315,43 @@ def _effective_fleet_size(
     route_km: float,
     dispatch_interval_h: float,
     speed_kmh: float = VEHICLE_SPEED_KMH,
+    *,
+    K_i: float | None = None,
+    mass: float | None = None,
+    sqrt_integral: float | None = None,
+    Lambda: float | None = None,
+    beta: float = BETA,
+    chance_eps: float | None = None,
+    vehicle_capacity: float | None = None,
 ) -> int:
-    """Convert continuous fleet utilization into an effective vehicle count."""
-    if route_km <= 1e-12 or dispatch_interval_h <= 1e-12 or speed_kmh <= 1e-12:
+    """Vehicles needed to sustain a district's dispatch schedule.
+
+    Two regimes, and the first is preferred:
+
+    * When the chance-constraint inputs are supplied, defer to
+      ``lib.fleet_sizing.optimal_fleet_from_moments``, which implements the
+      model's own rule (Proposition thm:fleet_lb): the smallest integer V_i
+      satisfying the capacity and return-time chance constraints, found by
+      binary search.  This is what real_case uses, and it is the rule the paper
+      proves.
+
+    * Otherwise fall back to the utilisation proxy ceil(route / (speed * T)).
+      The proxy is not the model's rule and can disagree materially: on the HCT
+      case it gave 3 vehicles where the chance constraints require 5.  It is
+      retained only for callers that cannot supply the demand moments.
+    """
+    if speed_kmh <= 1e-12 or dispatch_interval_h <= 1e-12:
+        return 0
+
+    if None not in (K_i, mass, sqrt_integral, Lambda, chance_eps, vehicle_capacity):
+        V_i, _T, _info = optimal_fleet_from_moments(
+            C_star=float(dispatch_interval_h), K_i=float(K_i), mass=float(mass),
+            sqrt_integral=float(sqrt_integral), Lambda=float(Lambda), beta=float(beta),
+            speed=float(speed_kmh), eps=float(chance_eps), Q=float(vehicle_capacity),
+        )
+        return int(V_i)
+
+    if route_km <= 1e-12:
         return 0
     cont_fleet = route_km / (speed_kmh * dispatch_interval_h)
     return int(math.ceil(max(cont_fleet - 1e-12, 0.0)))
@@ -430,7 +465,12 @@ def simulate_design(
 
         if len(cell_idx) > 0 and total_mass > 1e-15:
             cell_prob = mass / total_mass
-            K_dist[d] = float(np.linalg.norm(
+            # K_i is the ROUND-TRIP depot-to-district distance (see the model:
+            # "K_i denotes the round-trip depot-to-district distance").  Using
+            # the one-way distance halves the linehaul term AND corrupts the
+            # objective, since K_i enters the cost the dispatch interval is
+            # chosen against, making waiting look cheap relative to driving.
+            K_dist[d] = 2.0 * float(np.linalg.norm(
                 grid_pos[cell_idx] - depot_pos, axis=1,
             ).min())
         else:
@@ -536,7 +576,11 @@ def simulate_design(
         for d in range(n_districts)
     ))
     acc_wait        = float((T_dist / 2.0 * p_dist).sum())
-    acc_invehicle   = float((avg_tour_km / (2.0 * VEHICLE_SPEED_KMH) * p_dist).sum())
+    # In-vehicle time is the half-tour PLUS the outbound depot leg, because a
+    # user is aboard the vehicle for the linehaul as well.  K_dist is
+    # round-trip, so the outbound leg is K_dist/2.
+    acc_invehicle   = float(((avg_tour_km / 2.0 + K_dist / 2.0)
+                             / VEHICLE_SPEED_KMH * p_dist).sum())
     acc_T_w         = float((T_dist * p_dist).sum())
 
     avg_wait      = acc_wait / total_prob
@@ -602,7 +646,7 @@ def evaluate_design(
     Standard per-district cost evaluation.
 
     Per district i (root r_i, blocks B_i, dispatch interval T_i):
-      K_i  = dist(depot → closest block in B_i)           [linehaul, km]
+      K_i  = 2 * dist(depot → closest block in B_i)       [round-trip linehaul, km]
       F_i  = J(max ODD vector over B_i)                   [ODD cost]
       tour_i = BHH β√(Λ T_i) α_i  OR  road TSP on B_i    [in-district, km]
       fleet_i = tour_i / (speed × T_i)                    [amortized vehicles]
@@ -655,7 +699,8 @@ def evaluate_design(
         assigned_blocks = [block_ids[j] for j in assigned]
 
         # K_i: linehaul (km to closest block in district)
-        K_i = min(geodata.get_dist(depot_id, b) for b in assigned_blocks)
+        # Round-trip, per the model's definition of K_i.  See simulate_design.
+        K_i = 2.0 * min(geodata.get_dist(depot_id, b) for b in assigned_blocks)
 
         # F_i: ODD cost
         if Omega_dict and J_function:
@@ -701,11 +746,16 @@ def evaluate_design(
 
         # User times per rider (hours)
         wait_i      = T_i / 2.0
-        invehicle_i = tour_km / (2.0 * VEHICLE_SPEED_KMH)  # half-tour approximation
+        # Half-tour plus the outbound depot leg (K_i is round-trip, so K_i/2),
+        # because a user is aboard for the linehaul too.
+        invehicle_i = (tour_km / 2.0 + K_i / 2.0) / VEHICLE_SPEED_KMH
 
-        acc_linehaul    += period_linehaul    * district_prob
-        acc_in_district += period_in_district * district_prob
-        acc_odd         += period_odd         * district_prob
+        # Provider quantities are TOTALS across the region, not demand-weighted.
+        # Same convention as simulate_design above and as fully_od, vcc,
+        # carlsson and fr_detour. User quantities stay demand-weighted below.
+        acc_linehaul    += period_linehaul
+        acc_in_district += period_in_district
+        acc_odd         += period_odd
         acc_wait        += wait_i             * district_prob
         acc_invehicle   += invehicle_i        * district_prob
         acc_fleet       += fleet_i

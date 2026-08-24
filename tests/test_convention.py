@@ -13,6 +13,30 @@ Run:  python tests/test_convention.py
 import os, re, sys, pathlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
+
+def _statement(src, name, sep="="):
+    """Return a whole assignment/accumulation statement, continuation lines included.
+
+    Single-line regexes miss multi-line statements, which produced a false
+    failure when acc_invehicle was wrapped across two lines.
+    """
+    pat = re.compile(rf"^\s*{name}\s*\{sep}=?\s*", re.M) if sep == "+" else \
+          re.compile(rf"^\s*{name}\s*=\s*", re.M)
+    m = pat.search(src)
+    if not m:
+        return None
+    i = m.end()
+    depth, out = 0, []
+    for ch in src[i:]:
+        out.append(ch)
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "\n" and depth <= 0:
+            break
+    return "".join(out)
+
 _fail = []
 
 
@@ -26,20 +50,42 @@ def check(name, fn):
 def test_base_provider_terms_are_not_demand_weighted():
     src = pathlib.Path("lib/baselines/base.py").read_text()
     for term in ("acc_linehaul", "acc_in_district", "acc_odd", "acc_fleet"):
-        m = re.search(rf"^\s*{term}\s*=\s*(.+)$", src, re.M)
-        assert m, f"{term} not found"
-        line = m.group(1)
+        line = _statement(src, term)
+        assert line is not None, f"{term} not found"
         assert "p_dist" not in line, (
             f"{term} is demand-weighted: {line.strip()}. Provider quantities are "
             f"totals across the region; other evaluators report totals.")
+
+
+def test_evaluate_design_provider_terms_are_totals():
+    """base.py has TWO aggregation blocks. simulate_design and evaluate_design.
+
+    JointDRO/JointNom call evaluate_design, not simulate_design, so fixing only
+    the first left the joint methods unchanged and the discrepancy invisible.
+    """
+    src = pathlib.Path("lib/baselines/base.py").read_text()
+    body = src[src.index("def evaluate_design("):]
+    for term in ("acc_linehaul", "acc_in_district", "acc_odd"):
+        line = _statement(body, term, sep="+")
+        assert line is not None, f"{term} accumulation not found in evaluate_design"
+        assert "district_prob" not in line, (
+            f"evaluate_design {term} is demand-weighted: {line.strip()}")
+
+
+def test_evaluate_design_user_terms_stay_weighted():
+    src = pathlib.Path("lib/baselines/base.py").read_text()
+    body = src[src.index("def evaluate_design("):]
+    for term in ("acc_wait", "acc_invehicle"):
+        line = _statement(body, term, sep="+")
+        assert line is not None and "district_prob" in line, f"{term} must stay weighted"
 
 
 def test_base_user_terms_stay_demand_weighted():
     """User time is an average over users, so it MUST stay weighted."""
     src = pathlib.Path("lib/baselines/base.py").read_text()
     for term in ("acc_wait", "acc_invehicle"):
-        m = re.search(rf"^\s*{term}\s*=\s*(.+)$", src, re.M)
-        assert m and "p_dist" in m.group(1), f"{term} must stay demand-weighted"
+        line = _statement(src, term)
+        assert line is not None and "p_dist" in line, f"{term} must stay demand-weighted"
 
 
 def test_per_scenario_matches_reported_quantity():
@@ -57,6 +103,8 @@ if __name__ == "__main__":
     check("base provider terms are totals", test_base_provider_terms_are_not_demand_weighted)
     check("base user terms stay weighted", test_base_user_terms_stay_demand_weighted)
     check("SE replicates match reported units", test_per_scenario_matches_reported_quantity)
+    check("evaluate_design provider terms are totals", test_evaluate_design_provider_terms_are_totals)
+    check("evaluate_design user terms stay weighted", test_evaluate_design_user_terms_stay_weighted)
     print()
     if _fail:
         print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)
