@@ -111,6 +111,44 @@ def test_longer_interval_trades_wait_for_consolidation():
         "longer C must lower provider km/h through consolidation")
 
 
+def test_frontier_is_smooth_no_partial_window_jump():
+    """Provider cost must vary smoothly with C.
+
+    Using ceil(horizon/C) ran a full dispatch for the final PARTIAL window, so
+    provider cost jumped whenever horizon/C crossed an integer: 106.7 -> 99.1
+    km/h between C=0.384 and C=0.400 at a 4h horizon. That made the frontier
+    jagged and any interpolation across it meaningless, which produced a
+    spurious result in a heterogeneity experiment.
+    """
+    sc = _scen(lam=60.0, h=4.0, n=120, seed=77)
+    dm = np.zeros(4, dtype=int)
+    Cs = [0.350, 0.375, 0.384, 0.400, 0.425, 0.450]
+    prov, user = [], []
+    for C in Cs:
+        u, p = simulate_batched(sc, DEPOT, dm, [C], SPEED, 1)
+        prov.append(p.rate_kmph().mean)
+        user.append(np.mean(u.wait_h) + np.mean(u.invehicle_h))
+    # monotone: longer interval => less driving, more user time
+    for a, b in zip(prov, prov[1:]):
+        assert b <= a + 1e-9, f"provider not monotone in C: {prov}"
+    for a, b in zip(user, user[1:]):
+        assert b >= a - 1e-12, f"user time not monotone in C: {user}"
+    # and no step change larger than the surrounding trend
+    d = [abs(prov[i] - prov[i+1]) for i in range(len(prov)-1)]
+    assert max(d) < 3.0 * (sum(d) / len(d)), (
+        f"a discontinuity remains in the provider frontier: steps {d}")
+
+
+def test_identical_intervals_equal_uniform():
+    """Three identical intervals ARE a uniform design; must match exactly."""
+    sc = _scen(lam=60.0, h=4.0, n=80, seed=77)
+    dm = np.array([0, 0, 1, 1])
+    a_u, a_p = simulate_batched(sc, DEPOT, dm, [0.384, 0.384], SPEED, 2)
+    b_u, b_p = simulate_batched(sc, DEPOT, dm, [0.384] * 2, SPEED, 2)
+    assert abs(np.mean(a_u.invehicle_h) - np.mean(b_u.invehicle_h)) < 1e-12
+    assert abs(a_p.rate_kmph().mean - b_p.rate_kmph().mean) < 1e-12
+
+
 def test_on_demand_finite_fleet_queues():
     sc = _scen(lam=200.0)
     free_u, _ = simulate_on_demand(sc, DEPOT, SPEED, fleet_size=None)
@@ -144,6 +182,8 @@ if __name__ == "__main__":
     check("single-user batch == direct", test_single_user_batch_equals_direct)
     check("batched wait bounded by interval", test_batched_wait_bounded_by_interval)
     check("longer interval trades wait for km", test_longer_interval_trades_wait_for_consolidation)
+    check("frontier smooth, no window jump", test_frontier_is_smooth_no_partial_window_jump)
+    check("identical intervals == uniform", test_identical_intervals_equal_uniform)
     check("on-demand finite fleet queues", test_on_demand_finite_fleet_queues)
     check("provider rate has a standard error", test_provider_rate_has_a_standard_error)
     check("fixed route walk and wait are real", test_fixed_route_walk_and_wait_are_real)
