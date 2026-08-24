@@ -59,15 +59,45 @@ class Estimate:
         return f"{self.mean:.4g} +/- {self.se:.2g} (n={self.n})"
 
     def separated_from(self, other: "Estimate", n_se: float = 2.0) -> bool:
-        """True when two estimates differ by more than n_se combined standard errors.
+        """True when two INDEPENDENT estimates differ by more than n_se std errors.
 
-        Use this before claiming one mode beats another: a gap smaller than the
-        noise is not a result.
+        Only valid when the two estimates come from independent runs.  Under
+        common random numbers they are positively correlated by construction, so
+        this overstates SE(difference) and throws away the variance reduction CRN
+        exists to provide.  For CRN-paired estimates use paired_difference().
         """
+        if not (math.isfinite(self.mean) and math.isfinite(other.mean)):
+            raise ValueError(
+                "cannot compare estimates with non-finite means; "
+                f"got {self.mean} and {other.mean} (n={self.n}, {other.n})")
         pooled = math.sqrt(self.se ** 2 + other.se ** 2)
         if pooled <= 0:
             return self.mean != other.mean
         return abs(self.mean - other.mean) > n_se * pooled
+
+
+def paired_difference(a: Sequence[float], b: Sequence[float]) -> Estimate:
+    """Estimate of (mean of a) - (mean of b) from PAIRED per-scenario values.
+
+    This is the statistic to use when two service modes were evaluated against
+    the same demand realisations.  Differencing scenario by scenario cancels the
+    shared demand variation, which is the entire point of common random numbers:
+    the paired standard error is typically far smaller than the independent
+    pooled one, so real differences become detectable with fewer scenarios.
+
+    Requires equal length and matching scenario order.
+    """
+    x = np.asarray(list(a), dtype=float)
+    y = np.asarray(list(b), dtype=float)
+    if x.shape != y.shape:
+        raise ValueError(
+            f"paired_difference needs matching scenario counts, got {x.shape} and {y.shape}. "
+            f"Both modes must be evaluated against the same DemandScenarios.")
+    d = x - y
+    d = d[np.isfinite(d)]
+    if d.size == 0:
+        raise ValueError("no finite paired differences")
+    return summarize(d)
 
 
 def summarize(values: Sequence[float]) -> Estimate:
@@ -116,6 +146,11 @@ class DemandScenarios:
 
         Returns (positions, block_indices).
         """
+        if t1 > self.horizon_h + 1e-12:
+            raise ValueError(
+                f"window [{t0}, {t1}) exceeds the sampled horizon {self.horizon_h}h. "
+                f"Demand would be silently undercounted by ~{t1 / self.horizon_h:.1f}x. "
+                f"Re-sample with horizon_h >= the largest dispatch interval.")
         t = self.times[s]
         m = (t >= t0) & (t < t1)
         return self.scenarios[s][m], self.block_of[s][m]
@@ -194,14 +229,31 @@ def sample_demand_scenarios(
 
 
 def _pos_km(geodata, block_id) -> np.ndarray:
+    """(x, y) in km for a block.
+
+    Mirrors lib.baselines.base._get_pos, which is the accessor the real classes
+    actually satisfy: GeoData exposes `.pos`, ToyGeoData exposes
+    `.block_to_coord`. An earlier version probed for get_position/get_centroid/
+    get_pos, which NO class in this repository defines, so this raised on every
+    real geodata and passed only against a stub in the tests.
+
+    Deliberately no try/except: a broken accessor must surface, not be reported
+    as a missing one.
+    """
+    if hasattr(geodata, "pos") and geodata.pos is not None:
+        return np.asarray(geodata.pos[block_id], dtype=float) / 1000.0
+    if hasattr(geodata, "block_to_coord") and hasattr(geodata, "short_geoid_list"):
+        idx = list(geodata.short_geoid_list).index(block_id)
+        row, col = geodata.block_to_coord[idx]
+        return np.array([float(col), float(row)], dtype=float)
+    # test stubs and any future accessor
     for attr in ("get_position", "get_centroid", "get_pos"):
         fn = getattr(geodata, attr, None)
-        if fn is not None:
-            try:
-                return np.asarray(fn(block_id), dtype=float) / 1000.0
-            except Exception:
-                continue
-    raise AttributeError("geodata exposes no centroid accessor")
+        if callable(fn):
+            return np.asarray(fn(block_id), dtype=float) / 1000.0
+    raise AttributeError(
+        f"geodata exposes no position accessor for block {block_id!r}; "
+        f"expected .pos, .block_to_coord, or a get_position()-style method")
 
 
 # --------------------------------------------------------------------------

@@ -487,7 +487,7 @@ class Evaluate:
 
         return probability_dict_dict
 
-    def evaluate_tsp_mode_on_single_district(self, prob_dict, node_assignment, center_list, center, unit_wait_cost=1.0, overall_arrival_rate=1000, max_dipatch_interval=24, fixed_T=None):
+    def evaluate_tsp_mode_on_single_district(self, prob_dict, node_assignment, center_list, center, unit_wait_cost=1.0, overall_arrival_rate=1000, max_dipatch_interval=24, fixed_T=None, depot_id=None):
         """
         Evaluate the costs incurred by riders and the provider using TSP mode on a single district
         with its corresponding worst-case distribution dict.
@@ -517,18 +517,35 @@ class Evaluate:
         else:
             Tmin = 1e-3
             Tmax = max_dipatch_interval  # Use argument as the upper bound for search
-            # For legacy compatibility, set K_i and F_i to 0 (or use actual values if available)
-            try:
-                K_i = float(self.geodata.get_K(center))
-            except Exception:
-                K_i = 0.0
+            # C1: K_i is the ROUND-TRIP depot-to-district distance.  This used to
+            # read geodata.get_K(center), which returns a value only if the 'K'
+            # column exists; the sole writer of that column,
+            # GeoData.compute_K_for_all_blocks, has no call sites anywhere, so
+            # get_K always fell through and `except -> 0.0` set K_i = 0.  The
+            # dispatch interval was therefore solved with NO linehaul term while
+            # real_case charged 2*dr_min/T for it.  Compute it directly and let a
+            # missing depot raise rather than silently zeroing the term.
+            assigned = [b for b in node_list
+                        if node_assignment[node_list.index(b), district_idx] == 1] \
+                       if node_assignment is not None else [center]
+            _depot = depot_id or getattr(self.geodata, 'depot_id', None)
+            if _depot is None:
+                raise ValueError(
+                    "evaluate_tsp_mode_on_single_district needs a depot to compute the "
+                    "linehaul term K_i. Pass depot_id=... or set geodata.depot_id. "
+                    "Defaulting it to the district center silently sets K_i = 0, which "
+                    "is the defect this replaced.")
+            K_i = 2.0 * min(self.geodata.get_dist(_depot, b) for b in (assigned or [center]))
             try:
                 F_i = float(self.geodata.get_F(center))
             except Exception:
                 F_i = 0.0
             wr = getattr(self.geodata, 'wr', 1.0)
             wv = getattr(self.geodata, 'wv', 10.0)
-            alpha_i = district_prob_sqrt  # for compatibility with Partition convention
+            # C2: alpha must carry the beta*sqrt(Lambda) prefactor, since the model
+            # writes the in-district term as beta*sqrt(Lambda*C)*integral(sqrt f).
+            # Omitting it made the dispatch interval independent of demand.
+            alpha_i = BETA * math.sqrt(max(overall_arrival_rate, 0.0)) * district_prob_sqrt
             travel_discount = getattr(self.geodata, 'tsp_travel_discount', TSP_TRAVEL_DISCOUNT)
             alpha_provider = alpha_i / travel_discount if travel_discount else alpha_i
 
@@ -594,7 +611,7 @@ class Evaluate:
 
         return results_dict
 
-    def evaluate_tsp_mode(self, prob_dict, node_assignment, center_list, unit_wait_cost=1.0, overall_arrival_rate=1000, worst_case=True, max_dipatch_interval=24, fixed_T_by_district=None):
+    def evaluate_tsp_mode(self, prob_dict, node_assignment, center_list, unit_wait_cost=1.0, overall_arrival_rate=1000, worst_case=True, max_dipatch_interval=24, fixed_T_by_district=None, depot_id=None):
         """
         Evaluate the costs incurred by riders and the provider using TSP mode.
         For riders, the costs include
@@ -620,7 +637,7 @@ class Evaluate:
             results_dict[center] = self.evaluate_tsp_mode_on_single_district(
                 prob_dict, node_assignment, center_list, center,
                 unit_wait_cost, overall_arrival_rate, max_dipatch_interval,
-                fixed_T=fixed_T
+                fixed_T=fixed_T, depot_id=depot_id
             )
 
         return results_dict

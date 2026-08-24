@@ -629,12 +629,20 @@ class CarlssonPartition(BaselineMethod):
                 r_idx = block_ids.index(r)
                 assigned_blocks = [block_ids[j] for j in range(N)
                                    if round(assignment[j, r_idx]) == 1]
-                K_i = min(
+                # ROUND-TRIP depot-to-district distance, per the model's K_i.
+                # This was one-way, so the dispatch interval was chosen against
+                # half the linehaul.
+                K_i = 2.0 * min(
                     float(np.linalg.norm(block_pos[depot_idx] - block_pos[block_ids.index(b)]))
                     / 1000.0  # metres → km
                     for b in assigned_blocks
                 )
-                alpha_i = _bhh_alpha(geodata, assigned_blocks, prob_dict)
+                # alpha must carry the beta*sqrt(Lambda) prefactor.  Without it the
+                # dispatch interval does not respond to demand at all, so this
+                # baseline was regime-insensitive while the joint methods were not,
+                # confounding every comparison across a Lambda sweep.
+                alpha_i = BETA * math.sqrt(max(float(Lambda), 0.0)) * _bhh_alpha(
+                    geodata, assigned_blocks, prob_dict)
                 F_i = 0.0
                 if Omega_dict and J_function:
                     ref = next(iter(Omega_dict.values()))

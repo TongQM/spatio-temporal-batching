@@ -40,7 +40,8 @@ def main():
     ap.add_argument('--fleet', type=float, default=3.0,
                     help="Fleet budget. HCT operates 3 vehicles.")
     ap.add_argument('--wr', type=float, default=1.0)
-    ap.add_argument('--wv', type=float, default=1.0)
+    # Speed in km/h; must match the real_case rows (18.7108), not 1.0.
+    ap.add_argument('--wv', type=float, default=18.710765208297367)
     ap.add_argument('--districts', type=int, default=3)
     ap.add_argument('--rs-iters', type=int, default=10)
     args = ap.parse_args()

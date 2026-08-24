@@ -32,6 +32,7 @@ from lib.data import RouteData
 from lib.evaluate import Evaluate
 from lib.constants import TSP_TRAVEL_DISCOUNT
 from lib.fleet_sizing import optimal_fleet_from_moments
+from lib.crn import InvariantError
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from shapely.geometry import LineString
@@ -162,6 +163,11 @@ def _evaluate_fixed_route_full(geodata, prob: Dict[str, float], epsilon_km: floa
         total_mass = sum(v[0] for v in wait_summary.values()) or 1.0
         expected_wait_time = sum(m * w for (m, w) in wait_summary.values()) / total_mass
         expected_transit_time = sum(m * tr for (m, tr) in transit_summary.values()) / total_mass
+    except InvariantError:
+        # A violated simulation invariant means the numbers are meaningless, not
+        # merely missing. Degrading it to None here is exactly the silent failure
+        # the invariant exists to prevent, so let it propagate.
+        raise
     except Exception:
         expected_wait_time = None
         expected_transit_time = None
@@ -535,6 +541,7 @@ def _evaluate_tsp_partition(
         worst_case=True,
         max_dipatch_interval=max_dispatch_interval,
         fixed_T_by_district=None,
+        depot_id=depot_id,
     )
     per_worst, agg_worst = build_metrics(eval_worst)
 
@@ -548,6 +555,7 @@ def _evaluate_tsp_partition(
         worst_case=False,
         max_dipatch_interval=max_dispatch_interval,
         fixed_T_by_district=override_T_by_partition,
+        depot_id=depot_id,
     )
     per_exp, agg_exp = build_metrics(eval_exp)
 
@@ -695,15 +703,12 @@ def run(method: str, num_districts: int, visualize_baseline: bool = False, max_i
     # 2) TSP under original partition (unconstrained and constrained)
     #    Relocate baseline roots to be depot-closest so dist(depot, root) equals the
     #    shortest distance to the district, per modeling requirement.
-    try:
-        base_assign, base_roots = part.relocate_roots_to_depot_closest(base_assign, base_depot)
-    except Exception:
-        pass
-    # Relocate baseline roots to be depot-closest to align root IDs and distances
-    try:
-        base_assign, base_roots = part.relocate_roots_to_depot_closest(base_assign, base_depot)
-    except Exception:
-        pass
+    # Relocate baseline roots to be depot-closest. This is what makes
+    # K_i = 2*d(root, depot) equal 2*min_{x in P_i} d(x, depot), so if it fails
+    # the linehaul term is wrong for every district. Previously this call was
+    # duplicated and both copies swallowed the exception, so a failure produced
+    # silently wrong distances. Let it raise.
+    base_assign, base_roots = part.relocate_roots_to_depot_closest(base_assign, base_depot)
 
     # Compute realistic T* for baseline partition AFTER relocation so root IDs match
     try:

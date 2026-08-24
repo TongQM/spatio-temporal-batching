@@ -100,7 +100,10 @@ def main():
     ap.add_argument('--arrival-rate', type=float, default=9.0)
     ap.add_argument('--districts', type=int, default=3)
     ap.add_argument('--wr', type=float, default=1.0)
-    ap.add_argument('--wv', type=float, default=1.0)
+    # wv is a SPEED in km/h inside every g_bar objective.  Defaulting it to 1.0
+    # put three different speeds on one figure: 18.71 for the real_case rows,
+    # 30.0 hardcoded inside the baseline evaluators, and 1.0 here.
+    ap.add_argument('--wv', type=float, default=VEHICLE_KMH)
     ap.add_argument('--fleet', type=float, default=3.0)
     ap.add_argument('--rs-iters', type=int, default=10)
     ap.add_argument('--modes', nargs='*', default=None)
@@ -145,7 +148,10 @@ def main():
             print(f"[ok  ] {label}: user {rows[-1]['user_min']:.1f} min, "
                   f"provider {rows[-1]['provider_kmph']:.1f}, fleet {rows[-1]['fleet']}")
         except Exception as e:
+            # Record the failure instead of dropping the mode. A missing arm in
+            # the results JSON renders as a silently absent point on the figure.
             print(f"[FAIL] {label}: {type(e).__name__}: {e}")
+            rows.append({'mode': label, 'error': f"{type(e).__name__}: {e}"})
 
     os.makedirs('results/hct_service_modes', exist_ok=True)
     stamp = time.strftime('%Y%m%d_%H%M%S')

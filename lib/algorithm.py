@@ -1249,7 +1249,12 @@ class Partition:
                 self.geodata.get_dist(depot_id, block_ids[j]) 
                 for j in assigned
             )
-            K_i = min_depot_to_district_dist  # Distance-based linehaul cost to closest block
+            # C4: ROUND-TRIP, matching the master MILP in this same file
+            # (see the linehaul_cost constraint, which uses 2 * distance) and the
+            # model's definition of K_i.  This heuristic path used the one-way
+            # distance, so the dispatch interval was chosen against half the
+            # linehaul the evaluator then charged.
+            K_i = 2.0 * min_depot_to_district_dist
             
             # F_i: ODD cost based on district ODD features
             if root in district_omega_dict:

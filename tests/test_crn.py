@@ -7,7 +7,7 @@ import os, sys, math
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
 import numpy as np
-from lib.crn import (sample_demand_scenarios, summarize, Estimate,
+from lib.crn import (sample_demand_scenarios, summarize, Estimate, paired_difference,
                      check_horizon_covers_cycles, check_all_demand_served,
                      check_throughput, InvariantError)
 
@@ -132,6 +132,41 @@ def test_separated_from():
     assert a.separated_from(c), "should separate a 2.0 gap at se=0.1"
 
 
+def test_paired_difference_beats_independent_under_crn():
+    """The whole point of CRN: pairing shrinks SE(difference)."""
+    rng = np.random.default_rng(11)
+    # Shared demand variation must dominate the mode-specific effect for the
+    # independent test to be fooled; that is exactly the regime CRN targets.
+    shared = rng.normal(0.0, 30.0, size=400)      # demand variation, common to both
+    a = 100.0 + shared + rng.normal(0, 0.5, 400)
+    b =  98.0 + shared + rng.normal(0, 0.5, 400)  # true difference 2.0
+    pair = paired_difference(a, b)
+    ea, eb = summarize(a), summarize(b)
+    pooled = math.sqrt(ea.se**2 + eb.se**2)
+    assert abs(pair.mean - 2.0) < 0.2, f"paired mean {pair.mean}"
+    assert pair.se < pooled / 5, (
+        f"pairing should shrink SE a lot: paired {pair.se:.4f} vs pooled {pooled:.4f}")
+    # the real difference is detectable when paired, and not when treated independently
+    assert abs(pair.mean) > 2 * pair.se, "paired test should detect a true difference"
+    assert not ea.separated_from(eb), "independent test should MISS it (that is the bug)"
+
+
+def test_paired_difference_requires_matching_scenarios():
+    try:
+        paired_difference([1.0, 2.0, 3.0], [1.0, 2.0])
+    except ValueError:
+        return
+    raise AssertionError("mismatched scenario counts should raise")
+
+
+def test_separated_from_rejects_nan():
+    try:
+        summarize([]).separated_from(summarize([]))
+    except ValueError:
+        return
+    raise AssertionError("two failed runs must not report as separated")
+
+
 def test_horizon_invariant_catches_the_hct_bug():
     """The real defect: sim_time=3600 against cycles of 7588/8657/11263 s."""
     try:
@@ -176,6 +211,9 @@ if __name__ == "__main__":
         ("window count scales with width", test_window_count_scales_with_width),
         ("summarize mean/se/ci", test_summarize_mean_and_se),
         ("separated_from vs noise", test_separated_from),
+        ("paired difference beats independent", test_paired_difference_beats_independent_under_crn),
+        ("paired difference needs matching n", test_paired_difference_requires_matching_scenarios),
+        ("separated_from rejects NaN", test_separated_from_rejects_nan),
         ("horizon invariant catches HCT bug", test_horizon_invariant_catches_the_hct_bug),
         ("horizon invariant passes when ok", test_horizon_invariant_passes_when_adequate),
         ("served / throughput invariants", test_served_and_throughput_invariants),
