@@ -650,7 +650,17 @@ class CarlssonPartition(BaselineMethod):
                     for b in assigned_blocks:
                         d_omega = np.maximum(d_omega, Omega_dict.get(b, np.zeros_like(ref)))
                     F_i = J_function(d_omega)
-                dispatch_intervals[r] = _newton_T_star(K_i, F_i, alpha_i, wr, wv)
+                # Same capacity clip the joint methods get. Without it SP-Lit
+                # optimised unconstrained while Joint was clipped, so the
+                # comparison handicapped Joint by a constraint the model applies
+                # to both.
+                district_mass = sum(prob_dict.get(b, 0.0) for b in assigned_blocks)
+                dispatch_intervals[r] = _newton_T_star(
+                    K_i, F_i, alpha_i, wr, wv,
+                    Lambda=Lambda, mass=district_mass,
+                    chance_eps=getattr(geodata, 'chance_eps', 0.05),
+                    vehicle_capacity=getattr(geodata, 'vehicle_capacity', 12.0),
+                )
 
         return ServiceDesign(
             name=self._name,

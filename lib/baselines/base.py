@@ -12,7 +12,7 @@ import numpy as np
 
 from lib.constants import DEFAULT_FLEET_COST_RATE, TSP_TRAVEL_DISCOUNT
 from lib.crn import DemandScenarios, summarize
-from lib.fleet_sizing import optimal_fleet_from_moments
+from lib.fleet_sizing import lambda_bar, optimal_fleet_from_moments
 
 BETA = 0.7120          # BHH constant
 VEHICLE_SPEED_KMH = 30.0   # assumed shuttle speed for fleet/transit-time estimates
@@ -200,8 +200,22 @@ def _newton_T_star(
     discount: float = TSP_TRAVEL_DISCOUNT,
     T_min: float = 1e-3,
     T_max: float = 24.0,
+    *,
+    Lambda: Optional[float] = None,
+    mass: Optional[float] = None,
+    chance_eps: Optional[float] = None,
+    vehicle_capacity: Optional[float] = None,
 ) -> float:
-    """Newton's method for optimal T* (dispatch interval) for one district."""
+    """Newton's method for optimal T* (dispatch interval) for one district.
+
+    When the chance-constraint inputs are supplied, the unconstrained minimiser
+    is clipped by the capacity constraint, exactly as lib/algorithm.py does for
+    the joint methods.  Without this, SP-Lit optimised unconstrained while
+    Joint was clipped, so our own method was handicapped by a constraint the
+    model applies to both.  See appendix:evalPhi step 2: the capacity constraint
+    bounds C_i alone (V_i cancels from the per-vehicle load), so the constrained
+    optimum sits on the boundary whenever the unconstrained one exceeds it.
+    """
     alpha_provider = alpha_i / discount if discount else alpha_i
     c_min, c_max = math.sqrt(T_min), math.sqrt(T_max)
 
@@ -227,7 +241,19 @@ def _newton_T_star(
             c = c_new
             break
         c = c_new
-    return c ** 2
+
+    T_star = c ** 2
+
+    # appendix:evalPhi step 2 -- the capacity chance constraint bounds C_i alone,
+    # because V_i cancels from the per-vehicle load lambda_i = Lambda * C_i * mass.
+    # Only a shorter headway satisfies it, so the constrained optimum sits on the
+    # boundary when the unconstrained minimiser exceeds it.
+    if (Lambda is not None and mass is not None and chance_eps is not None
+            and vehicle_capacity is not None and Lambda > 0 and mass > 0):
+        cap_bound = lambda_bar(vehicle_capacity, chance_eps) / (Lambda * mass)
+        if T_star > cap_bound:
+            T_star = max(cap_bound, T_min)
+    return T_star
 
 
 def _get_pos(geodata, block_id: str) -> Tuple[float, float]:
