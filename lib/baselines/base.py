@@ -567,7 +567,15 @@ def simulate_design(
     # they are averages over users rather than totals over the region.
     total_prob = max(float(p_dist.sum()), 1e-12)
 
-    acc_linehaul    = float((K_dist / T_dist).sum())
+    # TOUR CONVENTION FOR simulate_design: tour_km comes from _nn_tsp_length,
+    # which routes depot -> points -> depot, so the depot legs are ALREADY inside
+    # tour_km.  Charging K_dist separately would double-count them.  Linehaul is
+    # therefore zero here, matching carlsson.py, which uses the same NN tour.
+    #
+    # evaluate_design below uses the OPPOSITE convention: its tour is the BHH
+    # closed form beta*sqrt(Lambda*T)*alpha, which excludes the depot, so it
+    # charges K_i separately.  Both are self-consistent; they must not be mixed.
+    acc_linehaul    = 0.0
     acc_in_district = float((avg_tour_km / (discount * T_dist)).sum())
     acc_odd         = float((F_dist / T_dist).sum())
     acc_fleet       = float((avg_tour_km / (VEHICLE_SPEED_KMH * T_dist)).sum())
@@ -579,8 +587,9 @@ def simulate_design(
     # In-vehicle time is the half-tour PLUS the outbound depot leg, because a
     # user is aboard the vehicle for the linehaul as well.  K_dist is
     # round-trip, so the outbound leg is K_dist/2.
-    acc_invehicle   = float(((avg_tour_km / 2.0 + K_dist / 2.0)
-                             / VEHICLE_SPEED_KMH * p_dist).sum())
+    # Half of the depot-inclusive tour already covers the outbound depot leg;
+    # adding K_dist/2 would double-count it under this convention.
+    acc_invehicle   = float((avg_tour_km / (2.0 * VEHICLE_SPEED_KMH) * p_dist).sum())
     acc_T_w         = float((T_dist * p_dist).sum())
 
     avg_wait      = acc_wait / total_prob

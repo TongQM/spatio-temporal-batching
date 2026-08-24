@@ -98,6 +98,30 @@ def test_per_scenario_matches_reported_quantity():
         "in_district_cost is a total; the standard error would not match.")
 
 
+def test_tour_conventions_are_not_mixed():
+    """A depot-inclusive tour must not also be charged a separate linehaul.
+
+    simulate_design's tour is _nn_tsp_length (depot -> points -> depot), so the
+    depot legs are already inside it and acc_linehaul must be zero.
+    evaluate_design's tour is the BHH closed form, which excludes the depot, so
+    it must charge K_i separately.  Mixing the two double-counts depot access.
+    """
+    src = pathlib.Path("lib/baselines/base.py").read_text()
+    sim = src[src.index("def simulate_design("):src.index("def evaluate_design(")]
+    ev = src[src.index("def evaluate_design("):]
+
+    assert "_nn_tsp_length" in sim, "simulate_design no longer uses the NN tour; recheck convention"
+    m = re.search(r"^\s*acc_linehaul\s*=\s*(.+)$", sim, re.M)
+    assert m and m.group(1).strip().startswith("0"), (
+        "simulate_design charges linehaul on top of a depot-inclusive NN tour, "
+        "which double-counts depot access")
+
+    assert "beta" in ev or "BETA" in ev, "evaluate_design no longer uses BHH; recheck convention"
+    m2 = re.search(r"^\s*acc_linehaul\s*\+=\s*(.+)$", ev, re.M)
+    assert m2 and "period_linehaul" in m2.group(1), (
+        "evaluate_design must charge K_i separately, since its BHH tour excludes the depot")
+
+
 if __name__ == "__main__":
     print("provider/user aggregation convention")
     check("base provider terms are totals", test_base_provider_terms_are_not_demand_weighted)
@@ -105,6 +129,7 @@ if __name__ == "__main__":
     check("SE replicates match reported units", test_per_scenario_matches_reported_quantity)
     check("evaluate_design provider terms are totals", test_evaluate_design_provider_terms_are_totals)
     check("evaluate_design user terms stay weighted", test_evaluate_design_user_terms_stay_weighted)
+    check("tour conventions are not mixed", test_tour_conventions_are_not_mixed)
     print()
     if _fail:
         print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)
