@@ -89,7 +89,7 @@ def _run(method, label, geodata, prob, omega, J, k, Lam, wr, wv):
         'invehicle_min': 60.0 * float(u.get('avg_invehicle_time_h', 0.0)),
         'provider_kmph': float(p.get('total_travel_cost', float('nan'))),
         'fleet': p.get('raw_fleet_size'),
-        'provider_se': float(p.get('provider_cost_se', 0.0) or 0.0),
+        'in_district_se': p.get('in_district_cost_se'),   # None = not computed
         'n_scenarios': p.get('n_scenarios'),
         'seconds': round(time.time() - t0, 1),
     }

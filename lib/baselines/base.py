@@ -95,9 +95,17 @@ class EvaluationResult:
     # Populated when the evaluator retains per-scenario replicates.  Without
     # these, a gap between two modes cannot be distinguished from sampling
     # noise; use crn.Estimate.separated_from() before claiming one mode wins.
-    provider_cost_se: float = 0.0
-    in_district_cost_se: float = 0.0
-    n_scenarios: int = 0
+    # None means "not computed by this evaluator", which is different from 0.0
+    # meaning "no sampling noise". Only base.py retains per-scenario replicates;
+    # the other evaluators leave these unset.
+    #
+    # in_district_cost_se covers ONLY the in-district term, which is the sole
+    # stochastic component: linehaul, ODD and T are design constants, and the
+    # fleet term is deterministic while fleet_cost_rate is 0. It is therefore
+    # equal to SE(provider_cost) under the shipped default but NOT under a
+    # nonzero fleet_cost_rate, so it is not named provider_cost_se.
+    in_district_cost_se: Optional[float] = None
+    n_scenarios: Optional[int] = None
 
     def to_dict(self) -> dict:
         return {
@@ -116,9 +124,10 @@ class EvaluationResult:
                 "odd_cost":              round(self.odd_cost, 6),
                 "fleet_size":            round(self.fleet_size, 4),
                 "raw_fleet_size":        int(self.raw_fleet_size),
-                "provider_cost_se":      float(self.provider_cost_se),
-                "in_district_cost_se":   float(self.in_district_cost_se),
-                "n_scenarios":           int(self.n_scenarios),
+                "in_district_cost_se":   (None if self.in_district_cost_se is None
+                                          else float(self.in_district_cost_se)),
+                "n_scenarios":           (None if self.n_scenarios is None
+                                          else int(self.n_scenarios)),
                 "avg_dispatch_interval_h": round(self.avg_dispatch_interval, 6),
                 "provider_cost":         round(self.provider_cost, 6),
             },
@@ -624,7 +633,6 @@ def simulate_design(
         total_travel_cost=total_travel_cost,
         fleet_size=fleet_size,
         raw_fleet_size=raw_fleet_size,
-        provider_cost_se=_in_district_est.se,
         in_district_cost_se=_in_district_est.se,
         n_scenarios=_in_district_est.n,
         avg_dispatch_interval=avg_dispatch_interval,
@@ -650,6 +658,10 @@ def evaluate_design(
     discount: float = TSP_TRAVEL_DISCOUNT,
     walk_time_override: float = 0.0,
     tour_km_overrides: Optional[Dict[str, float]] = None,
+    # Chance-constraint parameters for the model's fleet rule. Defaults match
+    # real_case/experiment.py so the two pipelines size fleets identically.
+    chance_eps: float = 0.05,
+    vehicle_capacity: float = 12.0,
 ) -> EvaluationResult:
     """
     Standard per-district cost evaluation.
@@ -751,7 +763,17 @@ def evaluate_design(
 
         # Fleet for this district: amortized utilization and effective count.
         fleet_i = tour_km / (VEHICLE_SPEED_KMH * T_i)
-        raw_fleet_i = _effective_fleet_size(tour_km, T_i)
+        # Fleet from the model's own rule (Proposition thm:fleet_lb): the
+        # smallest V_i satisfying the capacity and return-time chance
+        # constraints. The utilisation proxy ceil(tour/(speed*T)) is not that
+        # rule and disagrees materially (3 vs 5 vehicles on the HCT case).
+        # All the moments the rule needs are already in scope here.
+        raw_fleet_i = _effective_fleet_size(
+            tour_km, T_i,
+            K_i=K_i, mass=district_prob, sqrt_integral=alpha_i,
+            Lambda=Lambda, beta=beta,
+            chance_eps=chance_eps, vehicle_capacity=vehicle_capacity,
+        )
 
         # User times per rider (hours)
         wait_i      = T_i / 2.0
