@@ -529,6 +529,20 @@ def simulate_design(
     # two modes reflects their service logic rather than sampling noise.  Each
     # district takes the window [0, T_d) of the shared realisation, because
     # dispatch intervals differ by district and by mode.
+    # Per-user ride distances, pooled across scenarios.  A user's in-vehicle
+    # time is the distance from the depot to THEIR drop-off point along the
+    # realised tour, which _nn_tsp_route already returns as `cumulative`.  The
+    # previous code called _nn_tsp_length, discarded that, and approximated
+    # every user by half the tour.  That made a batched user appear to ride
+    # LESS than a door-to-door user to the same destination, which is
+    # impossible, and it made the ride length independent of demand when in
+    # fact a fuller tour means a longer ride for everyone on it.
+    #
+    # Every other evaluator in this package already measures per user:
+    # carlsson uses cumulative_km, fully_od the direct distance, vcc the
+    # per-request service time, temporal_only and fr_detour per-user arrivals.
+    ride_km_all: List[float] = []
+
     if demand_scenarios is not None:
         n_scenarios = len(demand_scenarios)
         tour_km_scenarios = np.zeros((n_scenarios, n_districts))
@@ -545,7 +559,9 @@ def simulate_design(
                 sel = pts[blk_to_dist[blk] == d]
                 if len(sel) == 0:
                     continue
-                tour_km_scenarios[s_i, d] = _nn_tsp_length(depot_pos, sel)
+                _order, _cum, _total = _nn_tsp_route(depot_pos, sel)
+                tour_km_scenarios[s_i, d] = _total
+                ride_km_all.extend(_cum.tolist())
     else:
         rng = np.random.default_rng(42)
         mu = Lambda * T_dist * p_dist  # expected demand per district (D,)
@@ -577,8 +593,11 @@ def simulate_design(
                 # Uniform jitter within cell for continuous sampling
                 points[:, 0] += rng.uniform(-0.5 * cell_dx, 0.5 * cell_dx, size=n_d)
                 points[:, 1] += rng.uniform(-0.5 * cell_dy, 0.5 * cell_dy, size=n_d)
-                # NN-TSP tour through realised demand points
-                tour_km_scenarios[s, d] = _nn_tsp_length(depot_pos, points)
+                # NN-TSP tour through realised demand points; keep the per-user
+                # cumulative distances rather than only the tour total.
+                _order, _cum, _total = _nn_tsp_route(depot_pos, points)
+                tour_km_scenarios[s, d] = _total
+                ride_km_all.extend(_cum.tolist())
 
     avg_tour_km = tour_km_scenarios.mean(axis=0)  # (D,)
 
@@ -624,7 +643,14 @@ def simulate_design(
     # round-trip, so the outbound leg is K_dist/2.
     # Half of the depot-inclusive tour already covers the outbound depot leg;
     # adding K_dist/2 would double-count it under this convention.
-    acc_invehicle   = float((avg_tour_km / (2.0 * VEHICLE_SPEED_KMH) * p_dist).sum())
+    # Measured per user from the realised tours.  Falls back to the half-tour
+    # approximation only when no tour was simulated (e.g. every district's tour
+    # was supplied through tour_km_overrides).
+    if ride_km_all:
+        _mean_ride_km = float(np.mean(ride_km_all))
+        acc_invehicle = (_mean_ride_km / VEHICLE_SPEED_KMH) * float(p_dist.sum())
+    else:
+        acc_invehicle = float((avg_tour_km / (2.0 * VEHICLE_SPEED_KMH) * p_dist).sum())
     acc_T_w         = float((T_dist * p_dist).sum())
 
     avg_wait      = acc_wait / total_prob

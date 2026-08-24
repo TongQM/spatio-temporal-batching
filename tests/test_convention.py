@@ -122,6 +122,53 @@ def test_tour_conventions_are_not_mixed():
         "evaluate_design must charge K_i separately, since its BHH tour excludes the depot")
 
 
+def test_in_vehicle_is_measured_per_user_not_approximated():
+    """simulate_design must read each user's ride off the realised tour.
+
+    _nn_tsp_route returns `cumulative`, the distance from the depot to each
+    visited point, which is exactly what that user rides. The old code called
+    _nn_tsp_length, discarded it, and used half the tour for everyone. That made
+    a batched user appear to ride LESS than a door-to-door user to the same
+    destination, and made ride length independent of demand when a fuller tour
+    means a longer ride for everyone on it.
+
+    Every other evaluator here already measures per user.
+    """
+    src = pathlib.Path("lib/baselines/base.py").read_text()
+    sim = src[src.index("def simulate_design("):src.index("def evaluate_design(")]
+    assert "_nn_tsp_route" in sim, (
+        "simulate_design must use _nn_tsp_route to get per-user cumulative "
+        "distances, not _nn_tsp_length which returns only the tour total")
+    assert "ride_km_all" in sim, "per-user ride distances are not collected"
+    # The assignment may go through an intermediate, so check the guarded block
+    # rather than the single statement.
+    i = sim.index("acc_invehicle")
+    block = sim[max(0, i - 400): i + 400]
+    assert "ride_km_all" in block, (
+        "in-vehicle time is still the half-tour approximation rather than the "
+        "measured per-user rides")
+    assert "avg_tour_km / (2.0 * VEHICLE_SPEED_KMH)" in block, (
+        "the half-tour fallback should remain for the case where no tour was "
+        "simulated, but it must not be the primary path")
+
+
+def test_other_evaluators_already_measure_per_user():
+    """Guard the ones that were already correct, so a refactor cannot regress them."""
+    import pathlib as _p
+    expect = {
+        "lib/baselines/carlsson.py":      "cumulative_km",
+        "lib/baselines/fully_od.py":      "one_way_km",
+        "lib/baselines/vcc.py":           "departure_h",
+        "lib/baselines/temporal_only.py": "_delivery_times_from_routes",
+        "lib/baselines/fr_detour.py":     "arrival_h",
+    }
+    for f, marker in expect.items():
+        src = _p.Path(f).read_text()
+        assert marker in src, (
+            f"{f} no longer references {marker}; it may have regressed from "
+            f"per-user measurement to an aggregate approximation")
+
+
 if __name__ == "__main__":
     print("provider/user aggregation convention")
     check("base provider terms are totals", test_base_provider_terms_are_not_demand_weighted)
@@ -130,6 +177,8 @@ if __name__ == "__main__":
     check("evaluate_design provider terms are totals", test_evaluate_design_provider_terms_are_totals)
     check("evaluate_design user terms stay weighted", test_evaluate_design_user_terms_stay_weighted)
     check("tour conventions are not mixed", test_tour_conventions_are_not_mixed)
+    check("in-vehicle measured per user", test_in_vehicle_is_measured_per_user_not_approximated)
+    check("other evaluators measure per user", test_other_evaluators_already_measure_per_user)
     print()
     if _fail:
         print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)

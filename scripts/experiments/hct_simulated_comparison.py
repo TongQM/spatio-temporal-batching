@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""All service modes on HCT, evaluated by SIMULATION on shared demand.
+
+Separation of concerns, which is the point of this script:
+  DESIGN      each mode uses its own designer, with whatever approximations it
+              likes (BHH, continuous approximation, LP, heuristics).
+  EVALUATION  every design is then scored the SAME way, by sampling demand and
+              running the service, so no mode is graded on its own convention.
+
+Common random numbers: all modes see identical sampled users, so a difference
+between two modes is the service logic and not sampling noise.
+
+Usage:
+  python scripts/experiments/hct_simulated_comparison.py --arrival-rate 9.0
+"""
+import argparse, json, os, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+
+import numpy as np
+
+from real_case.inputs import (load_geodata, set_geodata_speeds,
+                              load_probability_from_population,
+                              load_baseline_assignment)
+from lib.crn import sample_demand_scenarios
+from lib.sim_metrics import simulate_batched, simulate_on_demand, UserOutcome
+from lib.baselines.base import _get_pos
+
+VEHICLE_KMH = 18.710765208297367
+WALK_KMH = 5.04
+
+
+def _pos_km(geo, b):
+    return np.asarray(_get_pos(geo, b), dtype=float) / 1000.0
+
+
+def _district_map(geo, assignment, roots):
+    """block index -> district index, from an N x N assignment matrix."""
+    ids = list(geo.short_geoid_list)
+    root_idx = {r: k for k, r in enumerate(roots)}
+    out = np.full(len(ids), -1, dtype=int)
+    for j in range(len(ids)):
+        for r in roots:
+            if round(assignment[j, ids.index(r)]) == 1:
+                out[j] = root_idx[r]; break
+    # any unassigned block goes to its nearest root
+    for j in range(len(ids)):
+        if out[j] < 0:
+            out[j] = root_idx[min(roots, key=lambda r: geo.get_dist(r, ids[j]))]
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--arrival-rate', type=float, default=9.0)
+    ap.add_argument('--districts', type=int, default=3)
+    ap.add_argument('--scenarios', type=int, default=200)
+    ap.add_argument('--horizon', type=float, default=4.0)
+    ap.add_argument('--seed', type=int, default=20260824)
+    ap.add_argument('--fleet', type=float, default=3.0)
+    args = ap.parse_args()
+
+    geo = load_geodata()
+    set_geodata_speeds(geo, 'data/hct_routes.json', walk_kmh=WALK_KMH,
+                       vehicle_kmh=VEHICLE_KMH, compute_from_routes=False)
+    geo.chance_eps, geo.vehicle_capacity = 0.05, 12.0
+    prob = load_probability_from_population(geo)
+    ids = list(geo.short_geoid_list)
+    Lam, K = args.arrival_rate, args.districts
+
+    # ONE demand realisation set, shared by every mode.
+    scen = sample_demand_scenarios(geo, prob, Lambda=Lam, horizon_h=args.horizon,
+                                   n_scenarios=args.scenarios, seed=args.seed)
+    print(f"shared demand: {len(scen)} scenarios, horizon {args.horizon}h, "
+          f"mean {scen.counts.mean():.1f} users/scenario\n")
+
+    from lib.baselines.spatio_temporal import JointDRO, JointNom
+    from lib.baselines.carlsson import CarlssonPartition
+    from lib.baselines.fully_od import FullyOD
+
+    rows = []
+
+    # ---- designs that produce districts + dispatch intervals ---------------
+    for label, method in (("Joint-DRO", JointDRO()),
+                          ("Joint-Nom", JointNom()),
+                          ("SP-Lit (Carlsson)", CarlssonPartition())):
+        try:
+            t0 = time.time()
+            d = method.design(geo, prob, {}, lambda w: 0.0, K,
+                              Lambda=Lam, wr=1.0, wv=VEHICLE_KMH)
+            roots = list(d.district_roots)
+            dmap = _district_map(geo, d.assignment, roots)
+            intervals = [float(d.dispatch_intervals.get(r, 1.0)) for r in roots]
+            depot = _pos_km(geo, d.depot_id or roots[0])
+            u, p = simulate_batched(scen, depot, dmap, intervals, VEHICLE_KMH, len(roots))
+            su = u.summary(); pr = p.rate_kmph()
+            rows.append(dict(mode=label, n_users=len(u),
+                             wait_min=su['wait_h'].mean*60, wait_se=su['wait_h'].se*60,
+                             invehicle_min=su['invehicle_h'].mean*60,
+                             invehicle_se=su['invehicle_h'].se*60,
+                             walk_min=su['walk_h'].mean*60,
+                             user_min=su['total_h'].mean*60, user_se=su['total_h'].se*60,
+                             provider_kmph=pr.mean, provider_se=pr.se,
+                             intervals=[round(x,4) for x in intervals],
+                             seconds=round(time.time()-t0,1)))
+            print(f"[ok] {label}: user {rows[-1]['user_min']:.2f} min, "
+                  f"provider {pr.mean:.2f} km/h")
+        except Exception as e:
+            print(f"[FAIL] {label}: {type(e).__name__}: {e}")
+            rows.append(dict(mode=label, error=f"{type(e).__name__}: {e}"))
+
+    # ---- fully on-demand ---------------------------------------------------
+    try:
+        depot = _pos_km(geo, ids[0])
+        try:
+            od_design = FullyOD().design(geo, prob, {}, lambda w: 0.0, K,
+                                         Lambda=Lam, wr=1.0, wv=VEHICLE_KMH)
+            if od_design.depot_id:
+                depot = _pos_km(geo, od_design.depot_id)
+        except Exception:
+            pass
+        for fleet in (None, int(args.fleet)):
+            u, p = simulate_on_demand(scen, depot, VEHICLE_KMH, fleet_size=fleet)
+            su = u.summary(); pr = p.rate_kmph()
+            lbl = "Fully on-demand (unlimited fleet)" if fleet is None \
+                  else f"Fully on-demand (fleet {fleet})"
+            rows.append(dict(mode=lbl, n_users=len(u),
+                             wait_min=su['wait_h'].mean*60, wait_se=su['wait_h'].se*60,
+                             invehicle_min=su['invehicle_h'].mean*60,
+                             invehicle_se=su['invehicle_h'].se*60, walk_min=0.0,
+                             user_min=su['total_h'].mean*60, user_se=su['total_h'].se*60,
+                             provider_kmph=pr.mean, provider_se=pr.se))
+            print(f"[ok] {lbl}: user {rows[-1]['user_min']:.2f} min, provider {pr.mean:.2f} km/h")
+    except Exception as e:
+        print(f"[FAIL] on-demand: {type(e).__name__}: {e}")
+        rows.append(dict(mode="Fully on-demand", error=f"{type(e).__name__}: {e}"))
+
+    # ---- HCT's incumbent districts, its own three routes as the partition ---
+    try:
+        t0 = time.time()
+        base_assign, centers = load_baseline_assignment(geo)
+        roots = [str(c) for c in centers]
+        N = len(ids)
+        sq = np.zeros((N, N))
+        for j in range(base_assign.shape[0]):
+            for k, r in enumerate(roots):
+                if round(base_assign[j, k]) == 1:
+                    sq[j, ids.index(r)] = 1
+        dmap = _district_map(geo, sq, roots)
+        # incumbent headway = route cycle time; one vehicle per route
+        import json as _json
+        routes = _json.load(open('data/hct_routes.json'))
+        routes = routes if isinstance(routes, list) else routes.get('routes', routes)
+        cyc = {}
+        for rt in routes:
+            secs = [s.get('SecondsToNextStop', 0) for s in rt.get('Stops', [])]
+            if secs:
+                cyc[rt.get('Description', '?')] = sum(secs) / 3600.0
+        headway = float(np.mean(list(cyc.values()))) if cyc else 2.5
+        depot = _pos_km(geo, roots[0])
+        u, p = simulate_batched(scen, depot, dmap, [headway]*len(roots),
+                                VEHICLE_KMH, len(roots))
+        su = u.summary(); pr = p.rate_kmph()
+        rows.append(dict(mode="Incumbent districts, route headway", n_users=len(u),
+                         wait_min=su['wait_h'].mean*60, wait_se=su['wait_h'].se*60,
+                         invehicle_min=su['invehicle_h'].mean*60,
+                         invehicle_se=su['invehicle_h'].se*60, walk_min=0.0,
+                         user_min=su['total_h'].mean*60, user_se=su['total_h'].se*60,
+                         provider_kmph=pr.mean, provider_se=pr.se,
+                         intervals=[round(headway,4)]*len(roots),
+                         seconds=round(time.time()-t0,1)))
+        print(f"[ok] incumbent: user {rows[-1]['user_min']:.2f} min, provider {pr.mean:.2f} km/h")
+    except Exception as e:
+        print(f"[FAIL] incumbent: {type(e).__name__}: {e}")
+        rows.append(dict(mode="Incumbent", error=f"{type(e).__name__}: {e}"))
+
+    os.makedirs('results/hct_simulated', exist_ok=True)
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    out = f'results/hct_simulated/hct_sim_lambda{Lam:g}_{stamp}.json'
+    json.dump(dict(arrival_rate=Lam, districts=K, scenarios=args.scenarios,
+                   horizon_h=args.horizon, seed=args.seed, rows=rows),
+              open(out, 'w'), indent=2, default=str)
+    print(f"\nsaved {out}\n")
+
+    ok = [r for r in rows if 'error' not in r]
+    print(f"{'mode':<38}{'user min':>16}{'wait':>8}{'ride':>8}{'provider km/h':>18}")
+    for r in sorted(ok, key=lambda x: x['user_min']):
+        print(f"{r['mode'][:37]:<38}{r['user_min']:>9.2f} ±{r['user_se']:<5.2f}"
+              f"{r['wait_min']:>8.2f}{r['invehicle_min']:>8.2f}"
+              f"{r['provider_kmph']:>11.2f} ±{r['provider_se']:<5.2f}")
+
+
+if __name__ == '__main__':
+    main()
