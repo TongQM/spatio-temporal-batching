@@ -516,7 +516,27 @@ class Partition:
         _capacity_clipped = False
         if (_chance_eps is not None and _capacity is not None
                 and Lambda is not None and Lambda > 0):
-            _district_mass = float(np.sum(x_star * z_assignment))
+            # The capacity constraint needs the district's share of demand, a
+            # probability that sums to 1 across districts.  This used
+            # sum(x_star * z), but x_star is the CQCP's worst-case DENSITY, not a
+            # probability: the objective weights it by sqrt(area_j), and summing
+            # it raw gave ~7.8 per district against a true 0.31, three districts
+            # totalling 23 instead of 1.  Weighting by area removes most of that
+            # but leaves a uniform factor of exactly 2.5, so x_star carries a
+            # normalisation of its own and is not the right quantity here.
+            #
+            # The demand share is a known input, so take it from prob_dict and
+            # avoid depending on x_star's scaling convention at all.
+            #
+            # With the bad mass the bound was ~25x too tight, the clip fired on
+            # every district, and C_i was forced to roughly 30 seconds -- which
+            # collapsed the joint design onto fully-on-demand (on the 5x5 grid at
+            # Lambda=300 its total cost came within 2% of OD's).
+            #
+            # NOTE: under DRO the worst-case share, not the nominal one, is
+            # arguably what belongs here.  That is a modelling choice; whichever
+            # is used has to be a probability.
+            _district_mass = float(sum(prob_dict.get(b, 0.0) for b in assigned_blocks))
             if _district_mass > 0:
                 _cap_bound = lambda_bar(_capacity, _chance_eps) / (Lambda * _district_mass)
                 if ci_star**2 > _cap_bound:
