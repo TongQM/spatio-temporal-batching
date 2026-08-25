@@ -147,7 +147,7 @@ def test_in_vehicle_is_measured_per_user_not_approximated():
     assert "ride_km_all" in block, (
         "in-vehicle time is still the half-tour approximation rather than the "
         "measured per-user rides")
-    assert "avg_tour_km / (2.0 * VEHICLE_SPEED_KMH)" in block, (
+    assert "avg_tour_km / (2.0 * speed_kmh)" in block, (
         "the half-tour fallback should remain for the case where no tour was "
         "simulated, but it must not be the primary path")
 

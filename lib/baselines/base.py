@@ -31,8 +31,13 @@ class ServiceDesign:
     assignment: Optional[np.ndarray] = None
     depot_id: str = ""
     district_roots: List[str] = field(default_factory=list)
-    # root → T* (hours)
+    # root → C* (hours), the per-vehicle dispatch headway
     dispatch_intervals: Dict[str, float] = field(default_factory=dict)
+    # root → V_i, the vehicles the model's binary search assigns to the
+    # district.  Populated by evaluate_design.  The simulator needs it: without
+    # it every batched service dispatches on schedule for free, which is a
+    # bound rather than a service, and the binary search itself goes unchecked.
+    vehicles_by_district: Dict[str, int] = field(default_factory=dict)
     # root → fixed-route ordering (list of global block indices in visit order)
     district_routes: Dict[str, List[int]] = field(default_factory=dict)
     # High-level mode tag so non-partition designs do not have to fake districts.
@@ -409,6 +414,13 @@ def simulate_design(
     n_scenarios: int = 500,
     resolution: int = 100,
     demand_scenarios: Optional[DemandScenarios] = None,
+    # Vehicle speed used for every time conversion here: fleet sizing, ride time
+    # and the return-time chance constraint.  It was the module constant 30.0
+    # km/h, so a case whose vehicles actually move at 18.7 km/h was sized for a
+    # fleet 1.6x faster than the one being evaluated.  On HCT that gave V_i = 1
+    # per district, and simulating those vehicles at the real speed produced an
+    # 87-minute queue.
+    speed_kmh: float = VEHICLE_SPEED_KMH,
 ) -> EvaluationResult:
     """
     Continuous-space Monte Carlo evaluation.
@@ -632,9 +644,10 @@ def simulate_design(
     acc_linehaul    = 0.0
     acc_in_district = float((avg_tour_km / (discount * T_dist)).sum())
     acc_odd         = float((F_dist / T_dist).sum())
-    acc_fleet       = float((avg_tour_km / (VEHICLE_SPEED_KMH * T_dist)).sum())
+    acc_fleet       = float((avg_tour_km / (speed_kmh * T_dist)).sum())
     raw_fleet_size  = int(sum(
-        _effective_fleet_size(float(avg_tour_km[d]), float(T_dist[d]))
+        _effective_fleet_size(float(avg_tour_km[d]), float(T_dist[d]),
+                              speed_kmh=speed_kmh)
         for d in range(n_districts)
     ))
     acc_wait        = float((T_dist / 2.0 * p_dist).sum())
@@ -648,9 +661,9 @@ def simulate_design(
     # was supplied through tour_km_overrides).
     if ride_km_all:
         _mean_ride_km = float(np.mean(ride_km_all))
-        acc_invehicle = (_mean_ride_km / VEHICLE_SPEED_KMH) * float(p_dist.sum())
+        acc_invehicle = (_mean_ride_km / speed_kmh) * float(p_dist.sum())
     else:
-        acc_invehicle = float((avg_tour_km / (2.0 * VEHICLE_SPEED_KMH) * p_dist).sum())
+        acc_invehicle = float((avg_tour_km / (2.0 * speed_kmh) * p_dist).sum())
     acc_T_w         = float((T_dist * p_dist).sum())
 
     avg_wait      = acc_wait / total_prob
@@ -714,6 +727,13 @@ def evaluate_design(
     # real_case/experiment.py so the two pipelines size fleets identically.
     chance_eps: float = 0.05,
     vehicle_capacity: float = 12.0,
+    # Vehicle speed used for every time conversion here: fleet sizing, ride time
+    # and the return-time chance constraint.  It was the module constant 30.0
+    # km/h, so a case whose vehicles actually move at 18.7 km/h was sized for a
+    # fleet 1.6x faster than the one being evaluated.  On HCT that gave V_i = 1
+    # per district, and simulating those vehicles at the real speed produced an
+    # 87-minute queue.
+    speed_kmh: float = VEHICLE_SPEED_KMH,
 ) -> EvaluationResult:
     """
     Standard per-district cost evaluation.
@@ -814,24 +834,25 @@ def evaluate_design(
         period_odd         = F_i / T_i
 
         # Fleet for this district: amortized utilization and effective count.
-        fleet_i = tour_km / (VEHICLE_SPEED_KMH * T_i)
+        fleet_i = tour_km / (speed_kmh * T_i)
         # Fleet from the model's own rule (Proposition thm:fleet_lb): the
         # smallest V_i satisfying the capacity and return-time chance
         # constraints. The utilisation proxy ceil(tour/(speed*T)) is not that
         # rule and disagrees materially (3 vs 5 vehicles on the HCT case).
         # All the moments the rule needs are already in scope here.
         raw_fleet_i = _effective_fleet_size(
-            tour_km, T_i,
+            tour_km, T_i, speed_kmh=speed_kmh,
             K_i=K_i, mass=district_prob, sqrt_integral=alpha_i,
             Lambda=Lambda, beta=beta,
             chance_eps=chance_eps, vehicle_capacity=vehicle_capacity,
         )
+        design.vehicles_by_district[root] = int(raw_fleet_i)
 
         # User times per rider (hours)
         wait_i      = T_i / 2.0
         # Half-tour plus the outbound depot leg (K_i is round-trip, so K_i/2),
         # because a user is aboard for the linehaul too.
-        invehicle_i = (tour_km / 2.0 + K_i / 2.0) / VEHICLE_SPEED_KMH
+        invehicle_i = (tour_km / 2.0 + K_i / 2.0) / speed_kmh
 
         # Provider quantities are TOTALS across the region, not demand-weighted.
         # Same convention as simulate_design above and as fully_od, vcc,

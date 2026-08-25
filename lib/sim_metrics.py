@@ -114,16 +114,32 @@ def simulate_batched(
     interval_by_district: Sequence[float],
     speed_kmh: float,
     n_districts: int,
+    fleet_by_district: Optional[Sequence[int]] = None,
 ) -> Tuple[UserOutcome, ProviderOutcome]:
     """Batched service: hold demand for C_i, then run one tour per dispatch.
 
     A user arriving at time t in the window [k*C, (k+1)*C) is collected by the
-    dispatch at (k+1)*C, so their wait is that departure minus their arrival.
-    Their in-vehicle time is the distance from the depot to their own position
-    in the realised tour, which is where the previous closed form was wrong.
+    dispatch that closes that window, so their wait is that departure minus
+    their arrival.  Their in-vehicle time is the distance from the depot to
+    their own position in the realised tour, which is where the previous closed
+    form was wrong.
+
+    Every user who arrives inside the horizon is served.  The window holding the
+    last arrivals closes at (k+1)*C, which can fall past the horizon; that
+    dispatch still runs, because a real service does not abandon its final
+    batch.  Earlier versions dropped that demand and then divided provider km by
+    the shortened span, which gave each service a different denominator and a
+    different served population -- an incumbent on a 2.55 h headway was scored
+    on 64% of the users that Joint was scored on.
+
+    ``fleet_by_district`` gives V_i vehicles to district i.  A dispatch waits
+    for a free vehicle, so a design whose tour outlasts its own interval builds
+    a queue instead of dispatching on schedule for free.  Passing None keeps the
+    unlimited-fleet behaviour, which is a bound, not a service.
     """
     users = UserOutcome()
-    prov = ProviderOutcome(horizon_h=scenarios.horizon_h)
+    horizon = float(scenarios.horizon_h)
+    prov = ProviderOutcome(horizon_h=horizon)
     depot = np.asarray(depot_km, dtype=float)
 
     for s in range(len(scenarios)):
@@ -140,38 +156,32 @@ def simulate_batched(
                 continue
             pts, ts = pts_all[in_d], t_all[in_d]
 
-            # COMPLETE windows only.  Using ceil() ran a full dispatch for the
-            # final partial window, so provider cost jumped discontinuously
-            # whenever horizon/C crossed an integer (106.7 -> 99.1 km/h between
-            # C=0.384 and C=0.400 at a 4h horizon).  That made the frontier
-            # jagged and any interpolation across it meaningless.  Demand
-            # arriving after the last complete window is left unserved and
-            # excluded from both sides of the metric.
-            n_windows = int(np.floor(scenarios.horizon_h / C))
-            if n_windows < 1:
-                continue
+            n_windows = int(np.ceil(horizon / C))
+            n_veh = int(fleet_by_district[d]) if fleet_by_district is not None else 0
+            free = [0.0] * n_veh if n_veh > 0 else None
+
             for w in range(n_windows):
                 lo, hi = w * C, (w + 1) * C
-                m = (ts >= lo) & (ts < hi)
+                m = (ts >= lo) & (ts < min(hi, horizon))
                 if not np.any(m):
                     continue
                 batch, arrivals = pts[m], ts[m]
                 order, cumulative, total_km = _nn_tour(depot, batch)
                 km_this_scenario += total_km
-                depart = hi                       # dispatch closes the window
+
+                if free is None:
+                    depart = hi
+                else:
+                    j = int(np.argmin(free))
+                    depart = max(hi, free[j])
+                    free[j] = depart + total_km / speed_kmh
+
                 for k, idx in enumerate(order):
                     users.add(
                         wait=max(depart - arrivals[idx], 0.0),
                         invehicle=cumulative[k] / speed_kmh,
                     )
         prov.add(km_this_scenario)
-    # Rate is over the span actually simulated.  With complete windows only, a
-    # district covers floor(horizon/C)*C hours, which is <= horizon.  Using the
-    # nominal horizon would understate the rate by the unsimulated remainder.
-    spans = [int(np.floor(scenarios.horizon_h / float(C))) * float(C)
-             for C in interval_by_district if float(C) > 0]
-    if spans:
-        prov.horizon_h = float(np.mean(spans))
     return users, prov
 
 

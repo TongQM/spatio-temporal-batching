@@ -175,6 +175,60 @@ def test_fixed_route_walk_and_wait_are_real():
     assert p.rate_kmph().mean > 0
 
 
+def test_batched_finite_fleet_queues():
+    """A district whose tour outlasts its interval must build a queue.
+
+    With one vehicle and a dispatch interval far shorter than the round trip,
+    the vehicle cannot be back for the next window, so waits have to exceed the
+    interval.  The unlimited-fleet run is the control: it dispatches on schedule
+    and its waits stay inside the interval.  If the two agree, the fleet
+    argument is not reaching the dispatch logic -- which is exactly what
+    happened before, when simulate_batched had no fleet parameter at all and
+    the model's binary-search V_i was computed and then discarded.
+    """
+    sc = _scen()
+    dmap = np.zeros(4, dtype=int)
+    C = 0.05
+    u_inf, _ = simulate_batched(sc, DEPOT, dmap, [C], SPEED, 1)
+    u_one, _ = simulate_batched(sc, DEPOT, dmap, [C], SPEED, 1,
+                                fleet_by_district=[1])
+    w_inf, w_one = float(np.mean(u_inf.wait_h)), float(np.mean(u_one.wait_h))
+    assert w_inf <= C + 1e-9, f"unlimited fleet waited {w_inf:.4f} > interval {C}"
+    assert w_one > w_inf * 2.0, \
+        f"finite fleet did not queue: {w_one:.4f} vs unlimited {w_inf:.4f}"
+
+
+def test_batched_serves_every_user_in_horizon():
+    """No arrival inside the horizon may be dropped.
+
+    An earlier version ran only complete windows, so a service on a long
+    headway was scored on a fraction of the demand: the HCT incumbent at a
+    2.55 h headway saw 64% of the users Joint saw on the same scenario, and
+    its provider rate used a 2.55 h denominator against Joint's 3.84 h.
+    """
+    sc = _scen()
+    dmap = np.zeros(4, dtype=int)
+    expected = sum(len(x) for x in sc.scenarios)
+    for C in (0.3, 0.7, 1.55, 1.9):
+        u, _ = simulate_batched(sc, DEPOT, dmap, [C], SPEED, 1)
+        assert len(u) == expected, f"C={C}: served {len(u)} of {expected} users"
+
+
+def test_fleet_does_not_change_provider_km():
+    """Queueing delays users; it does not change the distance driven.
+
+    Same dispatches, same tours, later departures.  If provider km moves with
+    the fleet, the queue is dropping or duplicating batches.
+    """
+    sc = _scen()
+    dmap = np.zeros(4, dtype=int)
+    _, p_inf = simulate_batched(sc, DEPOT, dmap, [0.05], SPEED, 1)
+    _, p_one = simulate_batched(sc, DEPOT, dmap, [0.05], SPEED, 1,
+                                fleet_by_district=[1])
+    a, b = p_inf.rate_kmph().mean, p_one.rate_kmph().mean
+    assert abs(a - b) < 1e-9, f"provider km changed with fleet: {a:.6f} vs {b:.6f}"
+
+
 if __name__ == "__main__":
     print("simulation-based per-user metrics")
     check("cumulative is each user's actual ride", test_cumulative_is_each_users_actual_ride)
@@ -184,6 +238,9 @@ if __name__ == "__main__":
     check("longer interval trades wait for km", test_longer_interval_trades_wait_for_consolidation)
     check("frontier smooth, no window jump", test_frontier_is_smooth_no_partial_window_jump)
     check("identical intervals == uniform", test_identical_intervals_equal_uniform)
+    check("batched finite fleet queues", test_batched_finite_fleet_queues)
+    check("fleet does not change provider km", test_fleet_does_not_change_provider_km)
+    check("batched serves every user in horizon", test_batched_serves_every_user_in_horizon)
     check("on-demand finite fleet queues", test_on_demand_finite_fleet_queues)
     check("provider rate has a standard error", test_provider_rate_has_a_standard_error)
     check("fixed route walk and wait are real", test_fixed_route_walk_and_wait_are_real)

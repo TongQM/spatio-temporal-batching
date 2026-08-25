@@ -23,6 +23,7 @@ from real_case.inputs import (load_geodata, set_geodata_speeds,
                               load_baseline_assignment)
 from lib.crn import sample_demand_scenarios
 from lib.sim_metrics import simulate_batched, simulate_on_demand, UserOutcome
+from lib.baselines.base import evaluate_design
 from lib.baselines.base import _get_pos
 
 VEHICLE_KMH = 18.710765208297367
@@ -91,9 +92,24 @@ def main():
             dmap = _district_map(geo, d.assignment, roots)
             intervals = [float(d.dispatch_intervals.get(r, 1.0)) for r in roots]
             depot = _pos_km(geo, d.depot_id or roots[0])
-            u, p = simulate_batched(scen, depot, dmap, intervals, VEHICLE_KMH, len(roots))
+            # evaluate_design runs the model's own binary search and records
+            # V_i per district.  Without it the simulation dispatches on
+            # schedule regardless of whether a vehicle is free, which measures
+            # an unlimited-fleet bound instead of the service the model sized.
+            try:
+                evaluate_design(d, geo, prob, {}, lambda w: 0.0, Lam, 1.0, VEHICLE_KMH,
+                                speed_kmh=VEHICLE_KMH)
+                fleets = [int(d.vehicles_by_district.get(r, 0)) for r in roots]
+                if not all(v > 0 for v in fleets):
+                    fleets = None
+            except Exception as fe:
+                print(f"[warn] {label}: fleet sizing unavailable ({type(fe).__name__}: {fe}); "
+                      f"falling back to unlimited fleet")
+                fleets = None
+            u, p = simulate_batched(scen, depot, dmap, intervals, VEHICLE_KMH,
+                                    len(roots), fleet_by_district=fleets)
             su = u.summary(); pr = p.rate_kmph()
-            rows.append(dict(mode=label, n_users=len(u),
+            rows.append(dict(mode=label, n_users=len(u), fleet=fleets,
                              wait_min=su['wait_h'].mean*60, wait_se=su['wait_h'].se*60,
                              invehicle_min=su['invehicle_h'].mean*60,
                              invehicle_se=su['invehicle_h'].se*60,
