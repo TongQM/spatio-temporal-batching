@@ -47,6 +47,8 @@ class UserOutcome:
     wait_h: List[float] = field(default_factory=list)
     invehicle_h: List[float] = field(default_factory=list)
     walk_h: List[float] = field(default_factory=list)
+    # Populated only when a simulator is asked for per_district output.
+    by_district: Optional[Dict[int, "UserOutcome"]] = None
 
     def add(self, wait: float, invehicle: float, walk: float = 0.0) -> None:
         self.wait_h.append(float(wait))
@@ -71,6 +73,8 @@ class ProviderOutcome:
     """Per-scenario vehicle-kilometres, so a standard error is available."""
     km_per_scenario: List[float] = field(default_factory=list)
     horizon_h: float = 1.0
+    # Populated only when a simulator is asked for per_district output.
+    km_by_district: Optional[Dict[int, float]] = None
 
     def add(self, km: float) -> None:
         self.km_per_scenario.append(float(km))
@@ -115,6 +119,7 @@ def simulate_batched(
     speed_kmh: float,
     n_districts: int,
     fleet_by_district: Optional[Sequence[int]] = None,
+    per_district: bool = False,
 ) -> Tuple[UserOutcome, ProviderOutcome]:
     """Batched service: hold demand for C_i, then run one tour per dispatch.
 
@@ -132,6 +137,15 @@ def simulate_batched(
     different served population -- an incumbent on a 2.55 h headway was scored
     on 64% of the users that Joint was scored on.
 
+    ``per_district=True`` additionally records each district's own users and
+    kilometres on ``users.by_district`` / ``prov.km_by_district``.  The joint
+    model minimises the WORST district's cost, not the demand-weighted mean, so
+    scoring it on a pooled average measures something it never targeted: a design
+    that spends effort protecting a district holding a small share of demand
+    looks mediocre on an average and good on a maximum.  Both numbers have to be
+    available for the comparison to be about service design rather than about
+    which aggregate was chosen.
+
     ``fleet_by_district`` gives V_i vehicles to district i.  A dispatch waits
     for a free vehicle, so a design whose tour outlasts its own interval builds
     a queue instead of dispatching on schedule for free.  Passing None keeps the
@@ -141,6 +155,9 @@ def simulate_batched(
     horizon = float(scenarios.horizon_h)
     prov = ProviderOutcome(horizon_h=horizon)
     depot = np.asarray(depot_km, dtype=float)
+    if per_district:
+        users.by_district = {d: UserOutcome() for d in range(n_districts)}
+        prov.km_by_district = {d: 0.0 for d in range(n_districts)}
 
     for s in range(len(scenarios)):
         km_this_scenario = 0.0
@@ -177,10 +194,13 @@ def simulate_batched(
                     free[j] = depart + total_km / speed_kmh
 
                 for k, idx in enumerate(order):
-                    users.add(
-                        wait=max(depart - arrivals[idx], 0.0),
-                        invehicle=cumulative[k] / speed_kmh,
-                    )
+                    w = max(depart - arrivals[idx], 0.0)
+                    iv = cumulative[k] / speed_kmh
+                    users.add(wait=w, invehicle=iv)
+                    if per_district:
+                        users.by_district[d].add(wait=w, invehicle=iv)
+                if per_district:
+                    prov.km_by_district[d] += total_km
         prov.add(km_this_scenario)
     return users, prov
 

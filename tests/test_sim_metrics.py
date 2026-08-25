@@ -229,6 +229,48 @@ def test_fleet_does_not_change_provider_km():
     assert abs(a - b) < 1e-9, f"provider km changed with fleet: {a:.6f} vs {b:.6f}"
 
 
+def test_per_district_split_reconstructs_the_pool():
+    """Per-district users must partition the pooled users, losing none.
+
+    The joint model minimises the WORST district's cost. Scoring it only on the
+    pooled mean measures something it never targeted, so the split has to be
+    available -- and has to be exact, or a "worst district" number would be
+    computed from a subset of the demand.
+    """
+    sc = _scen()
+    dmap = np.array([0, 0, 1, 1], dtype=int)
+    u, p = simulate_batched(sc, DEPOT, dmap, [0.4, 0.6], SPEED, 2,
+                            per_district=True)
+    assert u.by_district is not None and p.km_by_district is not None
+    split = sum(len(u.by_district[d]) for d in (0, 1))
+    assert split == len(u), f"per-district users {split} != pooled {len(u)}"
+    km_split = sum(p.km_by_district.values())
+    km_pool = sum(p.km_per_scenario)
+    assert abs(km_split - km_pool) < 1e-6, f"km {km_split} != {km_pool}"
+
+
+def test_worst_district_differs_from_the_mean():
+    """With unequal intervals the worst district must be worse than the mean.
+
+    If these coincide, the max is not being computed over districts and the
+    equity metric would silently equal the average one.
+    """
+    sc = _scen()
+    dmap = np.array([0, 0, 1, 1], dtype=int)
+    u, _ = simulate_batched(sc, DEPOT, dmap, [0.1, 1.5], SPEED, 2,
+                            per_district=True)
+    pooled = float(np.mean(u.wait_h))
+    worst = max(float(np.mean(u.by_district[d].wait_h)) for d in (0, 1))
+    assert worst > pooled * 1.2, f"worst {worst:.4f} vs pooled mean {pooled:.4f}"
+
+
+def test_per_district_is_off_by_default():
+    """The extra bookkeeping must not appear unless asked for."""
+    sc = _scen()
+    u, p = simulate_batched(sc, DEPOT, np.zeros(4, dtype=int), [0.5], SPEED, 1)
+    assert u.by_district is None and p.km_by_district is None
+
+
 if __name__ == "__main__":
     print("simulation-based per-user metrics")
     check("cumulative is each user's actual ride", test_cumulative_is_each_users_actual_ride)
@@ -241,6 +283,9 @@ if __name__ == "__main__":
     check("batched finite fleet queues", test_batched_finite_fleet_queues)
     check("fleet does not change provider km", test_fleet_does_not_change_provider_km)
     check("batched serves every user in horizon", test_batched_serves_every_user_in_horizon)
+    check("per-district split reconstructs pool", test_per_district_split_reconstructs_the_pool)
+    check("worst district differs from mean", test_worst_district_differs_from_the_mean)
+    check("per-district off by default", test_per_district_is_off_by_default)
     check("on-demand finite fleet queues", test_on_demand_finite_fleet_queues)
     check("provider rate has a standard error", test_provider_rate_has_a_standard_error)
     check("fixed route walk and wait are real", test_fixed_route_walk_and_wait_are_real)
