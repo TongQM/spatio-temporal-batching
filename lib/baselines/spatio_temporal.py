@@ -125,6 +125,8 @@ def _joint_design(
     wr: float,
     wv: float,
     synthetic_refine_factor: int,
+    chance_eps: float = 0.05,
+    vehicle_capacity: float = 12.0,
 ) -> ServiceDesign:
     from lib.algorithm import Partition
 
@@ -137,7 +139,12 @@ def _joint_design(
             geodata, prob_dict, Omega_dict, synthetic_refine_factor
         )
 
-    partition = Partition(opt_geodata, num_districts, opt_prob, epsilon=epsilon)
+    # Capacity has to be threaded from the caller, not left at Partition's
+    # default: every baseline had drifted to its own vehicle size (TP-Lit 20,
+    # FR-Detour 15, VCC 3, here 12), which made the service comparison partly a
+    # comparison of vehicle sizes.  The sweep now pins one value for all of them.
+    partition = Partition(opt_geodata, num_districts, opt_prob, epsilon=epsilon,
+                          chance_eps=chance_eps, vehicle_capacity=vehicle_capacity)
     depot_id, roots, assignment, _, district_info = partition.random_search(
         max_iters=max_iters,
         prob_dict=opt_prob,
@@ -167,9 +174,12 @@ class JointNom(BaselineMethod):
     Corresponds to 'Joint-Nom' in the comparison table.
     """
 
-    def __init__(self, max_iters: int = 200, synthetic_refine_factor: int = 2):
+    def __init__(self, max_iters: int = 200, synthetic_refine_factor: int = 2,
+                 chance_eps: float = 0.05, vehicle_capacity: float = 12.0):
         self.max_iters = max_iters
         self.synthetic_refine_factor = synthetic_refine_factor
+        self.chance_eps = float(chance_eps)
+        self.vehicle_capacity = float(vehicle_capacity)
 
     def design(self, geodata, prob_dict, Omega_dict, J_function,
                num_districts, Lambda=1.0, wr=1.0, wv=10.0, **kwargs) -> ServiceDesign:
@@ -179,6 +189,8 @@ class JointNom(BaselineMethod):
             J_function=J_function, num_districts=num_districts,
             Lambda=Lambda, wr=wr, wv=wv,
             synthetic_refine_factor=self.synthetic_refine_factor,
+            chance_eps=self.chance_eps,
+            vehicle_capacity=self.vehicle_capacity,
         )
 
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict, J_function,
@@ -213,10 +225,14 @@ class JointDRO(BaselineMethod):
     Corresponds to 'Joint-DRO' in the comparison table.
     """
 
-    def __init__(self, epsilon: float = 1e-3, max_iters: int = 200, synthetic_refine_factor: int = 2):
+    def __init__(self, epsilon: float = 1e-3, max_iters: int = 200,
+                 synthetic_refine_factor: int = 2,
+                 chance_eps: float = 0.05, vehicle_capacity: float = 12.0):
         self.epsilon = epsilon
         self.max_iters = max_iters
         self.synthetic_refine_factor = synthetic_refine_factor
+        self.chance_eps = float(chance_eps)
+        self.vehicle_capacity = float(vehicle_capacity)
 
     def design(self, geodata, prob_dict, Omega_dict, J_function,
                num_districts, Lambda=1.0, wr=1.0, wv=10.0, **kwargs) -> ServiceDesign:
@@ -226,6 +242,8 @@ class JointDRO(BaselineMethod):
             J_function=J_function, num_districts=num_districts,
             Lambda=Lambda, wr=wr, wv=wv,
             synthetic_refine_factor=self.synthetic_refine_factor,
+            chance_eps=self.chance_eps,
+            vehicle_capacity=self.vehicle_capacity,
         )
 
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict, J_function,
