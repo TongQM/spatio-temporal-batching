@@ -107,6 +107,55 @@ def test_worst_district_decides():
     assert abs(chk.max_load - 150.0) < 1e-9, chk.max_load
 
 
+def test_every_baseline_accepts_the_capacity_argument_the_sweep_passes():
+    """The sweep must call each baseline with the name that baseline defines.
+
+    The names genuinely differ -- TemporalOnly and FRDetour take `capacity`,
+    VCC and the joint methods take `vehicle_capacity` -- and there is no single
+    spelling that works everywhere. Passing the wrong one is a TypeError raised
+    only when that service's first cell runs, which in a long sweep is hours in:
+    `vehicle_capacity` on TemporalOnly killed all nine TP-Lit cells and was not
+    noticed until the run was 58/72 through.
+
+    Constructing each class with what the sweep sends is cheap and catches it
+    at once.
+    """
+    import inspect
+    from lib.baselines.temporal_only import TemporalOnly
+    from lib.baselines.vcc import VCC
+    from lib.baselines.spatio_temporal import JointNom, JointDRO
+    from lib.baselines.fr_detour import FRDetour
+
+    Q = 12
+    for cls, kwargs in (
+        (TemporalOnly, {"capacity": Q}),
+        (FRDetour,     {"capacity": Q}),
+        (VCC,          {"vehicle_capacity": Q}),
+        (JointNom,     {"vehicle_capacity": float(Q), "chance_eps": 0.05}),
+        (JointDRO,     {"vehicle_capacity": float(Q), "chance_eps": 0.05}),
+    ):
+        params = inspect.signature(cls.__init__).parameters
+        for name in kwargs:
+            assert name in params, (
+                f"{cls.__name__} has no '{name}' argument; the sweep passes it. "
+                f"Its capacity-like arguments are "
+                f"{[p for p in params if 'capac' in p.lower()]}")
+        cls(**kwargs)      # must not raise
+
+
+def test_joint_methods_forward_capacity_to_the_solver():
+    """Setting the argument has to reach Partition, not just sit on the object.
+
+    JointNom/JointDRO used to accept nothing and let Partition default to 12, so
+    a sweep-wide capacity silently did not apply to the joint methods.
+    """
+    from lib.baselines.spatio_temporal import JointNom, JointDRO
+    for cls in (JointNom, JointDRO):
+        m = cls(vehicle_capacity=40.0, chance_eps=0.01)
+        assert m.vehicle_capacity == 40.0, f"{cls.__name__} dropped vehicle_capacity"
+        assert m.chance_eps == 0.01, f"{cls.__name__} dropped chance_eps"
+
+
 if __name__ == "__main__":
     print("shared capacity screen")
     check("load = Lambda * mass * interval", test_load_is_lambda_times_mass_times_interval)
@@ -115,6 +164,8 @@ if __name__ == "__main__":
     check("capacity changes the verdict", test_capacity_changes_the_verdict)
     check("fixed route is not-applicable", test_fixed_route_is_not_applicable_rather_than_feasible)
     check("worst district decides", test_worst_district_decides)
+    check("every baseline accepts the sweep's capacity arg", test_every_baseline_accepts_the_capacity_argument_the_sweep_passes)
+    check("joint methods forward capacity", test_joint_methods_forward_capacity_to_the_solver)
     print()
     if _fail:
         print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)

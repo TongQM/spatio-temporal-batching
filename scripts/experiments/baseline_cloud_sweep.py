@@ -907,7 +907,7 @@ class _PartitionKSweep:
     """
 
     def __init__(self, base_cls, k_grid, ctor_grid=None,
-                 regime_insensitive=False, capacity=None, capacity_eps=0.05,
+                 regime_insensitive=False, screen_capacity=None, screen_eps=0.05,
                  **base_kwargs):
         """Sweep partition method over K and (optionally) a constructor-arg grid.
 
@@ -930,8 +930,12 @@ class _PartitionKSweep:
         # per dispatch against a 12-seat vehicle.  Screening every combo at one
         # capacity is what makes the sweep a comparison of designs rather than
         # of whose vehicle was biggest.  None disables the screen.
-        self.capacity = capacity
-        self.capacity_eps = float(capacity_eps)
+        # Named screen_* so they cannot be confused with a baseline's own
+        # capacity argument: everything else here lands in **base_kwargs and is
+        # forwarded to base_cls, so a bare `capacity` would be swallowed by the
+        # screen instead of reaching TemporalOnly(capacity=...).
+        self.screen_capacity = screen_capacity
+        self.screen_eps = float(screen_eps)
         self.regime_insensitive = bool(regime_insensitive)
         self.base_kwargs = base_kwargs
 
@@ -999,9 +1003,9 @@ class _PartitionKSweep:
                     Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate,
                 )
             n_total += 1
-            if self.capacity is not None:
+            if self.screen_capacity is not None:
                 chk = feasibility(d, geodata, prob_dict, Lambda,
-                                  self.capacity, self.capacity_eps)
+                                  self.screen_capacity, self.screen_eps)
                 if chk.applicable and not chk.feasible:
                     n_screened += 1
                     if chk.max_load < fallback_load:
@@ -1017,10 +1021,10 @@ class _PartitionKSweep:
         # Never drop coverage silently: say what the screen removed.
         if n_screened:
             print(f"      [capacity] {self.base_cls.__name__}: {n_screened}/{n_total} "
-                  f"combos exceed Q={self.capacity} at Lambda={Lambda:g}")
+                  f"combos exceed Q={self.screen_capacity} at Lambda={Lambda:g}")
         if best_result is None and fallback_result is not None:
             print(f"      [capacity] {self.base_cls.__name__}: NO feasible combo at "
-                  f"Q={self.capacity}, Lambda={Lambda:g}; reporting the least "
+                  f"Q={self.screen_capacity}, Lambda={Lambda:g}; reporting the least "
                   f"overloaded (max load {fallback_load:.1f}) -- this row is INFEASIBLE")
             return fallback_result
         if best_result is None:
@@ -1211,7 +1215,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 CarlssonPartition,
                 k_grid=[2, 3, 4, 5, 6],
                 ctor_grid={"T_fixed": [0.1, 0.2, 0.3, 0.5, 0.8, 1.0]},
-                capacity=args.vehicle_capacity, capacity_eps=args.capacity_eps,
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
                 # CarlssonPartition.design with fixed T_fixed ignores
                 # (Lambda, wr, wv): memoize designs across regime points.
                 regime_insensitive=True,
@@ -1231,8 +1235,11 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                     "T_fixed": [0.15, 0.5],
                     "max_fleet": [30, 100],
                 },
-                capacity=args.vehicle_capacity, capacity_eps=args.capacity_eps,
-                vehicle_capacity=int(args.vehicle_capacity),
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
+                # TemporalOnly's own argument is `capacity`, not
+                # `vehicle_capacity`; the wrong name here failed all nine TP-Lit
+                # cells with a TypeError partway through a sweep.
+                capacity=int(args.vehicle_capacity),
                 # n_candidates=0 → fall back to real BG centroids and
                 # population-weighted prob_dict (instead of random uniform points).
                 n_candidates=(0 if args.mode == "real" else args.tp_candidates),
@@ -1250,7 +1257,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             "make_method": lambda s: _PartitionKSweep(
                 JointNom, k_grid=[2, 3, 4, 5, 6],
                 max_iters=args.rs_iters,
-                capacity=args.vehicle_capacity, capacity_eps=args.capacity_eps,
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
                 vehicle_capacity=args.vehicle_capacity,
                 chance_eps=args.capacity_eps,
             ),
@@ -1266,7 +1273,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 JointDRO, k_grid=[2, 3, 4, 5, 6],
                 epsilon=float(args.epsilon),
                 max_iters=args.rs_iters,
-                capacity=args.vehicle_capacity, capacity_eps=args.capacity_eps,
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
                 vehicle_capacity=args.vehicle_capacity,
                 chance_eps=args.capacity_eps,
             ),
