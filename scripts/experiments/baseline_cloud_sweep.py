@@ -478,6 +478,20 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--vcc_fleet_grid", type=float, nargs="+", default=[5, 10, 20, 30, 50],
+        help=(
+            "VCC fleet sizes to sweep. VCC prunes its insertion search with "
+            "`len(events) > vehicle_capacity`, so raising its capacity from the "
+            "old default of 3 to a shared 12 removed most of that pruning and "
+            "made each cell 1-2.5 h. Cut this grid rather than the capacity: the "
+            "capacity is the fairness fix, the grid size is just cost."
+        ),
+    )
+    parser.add_argument(
+        "--vcc_walk_grid", type=float, nargs="+", default=[0.1, 0.3, 0.5],
+        help="VCC max-walk values to sweep. See --vcc_fleet_grid.",
+    )
+    parser.add_argument(
         "--vehicle_capacity",
         type=float,
         default=12.0,
@@ -1286,8 +1300,8 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             "varying_note": regime_note + " (fleet × walk grid; best picked per regime by aggregate cost)",
             "settings": list(shared_settings),
             "make_method": lambda s: VCC(
-                fleet_size_grid=[5, 10, 20, 30, 50],
-                max_walk_grid=[0.1, 0.3, 0.5],
+                fleet_size_grid=[int(f) for f in args.vcc_fleet_grid],
+                max_walk_grid=list(args.vcc_walk_grid),
                 vehicle_capacity=int(args.vehicle_capacity),
             ),
         },
