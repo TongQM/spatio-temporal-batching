@@ -5,7 +5,7 @@ from gurobipy import GRB
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 from lib.data import GeoData
-from lib.constants import TSP_TRAVEL_DISCOUNT
+from lib.constants import TSP_TRAVEL_DISCOUNT, VEHICLE_SPEED_KMH
 from lib.fleet_sizing import lambda_bar
 import logging
 import concurrent.futures
@@ -15,7 +15,8 @@ import multiprocessing as mp
 
 class Partition:
     def __init__(self, geodata: GeoData, num_districts, prob_dict, epsilon=0.0001,
-                 chance_eps: float = 0.05, vehicle_capacity: float = 12.0):
+                 chance_eps: float = 0.05, vehicle_capacity: float = 12.0,
+                 speed_kmh: float = VEHICLE_SPEED_KMH):
         """
         Initialize the Partition object.
 
@@ -33,6 +34,7 @@ class Partition:
         # chance_eps is the violation probability; it is unrelated to `epsilon`.
         self.chance_eps = chance_eps
         self.vehicle_capacity = vehicle_capacity
+        self.speed_kmh = float(speed_kmh)
         
         # Precompute and cache distance matrix for all blocks (expensive operation)
         print("Precomputing distance matrix for CQCP subproblems...")
@@ -470,11 +472,25 @@ class Partition:
             if wv is None:
                 wv = getattr(self.geodata, 'wv', 10.0)
         
+        speed_kmh = float(getattr(self, 'speed_kmh', VEHICLE_SPEED_KMH))
+
         def g_bar_objective(ci):
-            """Objective function g_bar(ci)"""
+            """Objective function g_bar(ci).
+
+            The rider terms are TIMES, so the two distance terms are divided by
+            the physical speed.  They used to be divided by wv, which is a
+            provider cost weight [cost / vehicle-km] pinned to 1.0 in regime
+            view -- see .claude/rules/baseline_sweep.md, which says outright not
+            to read wv as a speed.  alpha_i * ci is the tour in kilometres, so
+            with wv = 1 that term stayed in km and was summed with a wait term
+            in hours.  Measured on the toy grid, rider travel came out 6.1x
+            rider wait where it should be roughly 0.2x, so the first-order
+            condition was set almost entirely by tour length rather than by any
+            trade-off against waiting.
+            """
             provider = (K_i + F_i) * ci**-2 + alpha_provider * ci**-1
-            rider_linehaul = wr/(2*wv) * K_i
-            rider_travel = (wr/wv) * alpha_i * ci
+            rider_linehaul = wr * K_i / (2.0 * speed_kmh)
+            rider_travel = wr * alpha_i * ci / speed_kmh
             rider_wait = wr * ci**2
             return provider + rider_linehaul + rider_travel + rider_wait
 
@@ -485,7 +501,8 @@ class Partition:
             # Newton's method for optimal ci (dispatch subinterval)
             # g_bar is strictly convex, so we can find the exact optimum analytically
             def g_bar_derivative(ci):
-                return (-2*(K_i + F_i) * ci**-3 - alpha_provider * ci**-2 + 2*wr*ci + (wr/wv) * alpha_i)
+                return (-2*(K_i + F_i) * ci**-3 - alpha_provider * ci**-2
+                        + 2*wr*ci + wr * alpha_i / speed_kmh)
 
             def g_bar_second_derivative(ci):
                 return (6*(K_i + F_i) * ci**-4 + 2*alpha_provider * ci**-3 + 2*wr)

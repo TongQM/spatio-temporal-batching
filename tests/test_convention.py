@@ -169,6 +169,43 @@ def test_other_evaluators_already_measure_per_user():
             f"per-user measurement to an aggregate approximation")
 
 
+def test_rider_terms_in_the_design_objective_are_times_not_distances():
+    """The design objective's rider terms must be divided by a SPEED.
+
+    alpha_i * ci is the tour in kilometres. It used to be divided by wv, which
+    .claude/rules/baseline_sweep.md defines as a provider cost weight
+    [cost / vehicle-km] and explicitly says must not be read as a speed. With wv
+    pinned to 1.0 in regime view, that term stayed in kilometres and was summed
+    with a wait term in hours: rider travel measured 6.1x rider wait where the
+    physical ratio is about 0.2x, so the first-order condition was set by tour
+    length rather than by any trade-off against waiting.
+    """
+    for path, fn in (("lib/algorithm.py", "g_bar_objective"),
+                     ("lib/baselines/base.py", "g_prime")):
+        src = pathlib.Path(path).read_text()
+        i = src.index(f"def {fn}(")
+        block = src[i:i + 2200]
+        assert "wr / wv" not in block and "(wr/wv)" not in block, (
+            f"{path}:{fn} still divides a rider distance term by wv, a cost "
+            f"weight, instead of by a speed")
+        assert "speed_kmh" in block, (
+            f"{path}:{fn} must divide its rider distance terms by speed_kmh")
+
+
+def test_speed_is_one_constant_not_two():
+    """A single physical speed, so fleet sizing and the objective agree.
+
+    base.py used to define its own VEHICLE_SPEED_KMH = 30.0 while algorithm.py
+    had no speed at all.
+    """
+    from lib.constants import VEHICLE_SPEED_KMH as c_speed
+    from lib.baselines.base import VEHICLE_SPEED_KMH as b_speed
+    assert c_speed == b_speed, "base must source the speed from lib.constants"
+    src = pathlib.Path("lib/baselines/base.py").read_text()
+    assert "VEHICLE_SPEED_KMH = 30.0" not in src, (
+        "base.py redefines the speed instead of importing it")
+
+
 if __name__ == "__main__":
     print("provider/user aggregation convention")
     check("base provider terms are totals", test_base_provider_terms_are_not_demand_weighted)
@@ -179,6 +216,8 @@ if __name__ == "__main__":
     check("tour conventions are not mixed", test_tour_conventions_are_not_mixed)
     check("in-vehicle measured per user", test_in_vehicle_is_measured_per_user_not_approximated)
     check("other evaluators measure per user", test_other_evaluators_already_measure_per_user)
+    check("rider terms are times not distances", test_rider_terms_in_the_design_objective_are_times_not_distances)
+    check("one speed constant", test_speed_is_one_constant_not_two)
     print()
     if _fail:
         print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)

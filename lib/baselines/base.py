@@ -15,7 +15,7 @@ from lib.crn import DemandScenarios, summarize
 from lib.fleet_sizing import lambda_bar, optimal_fleet_from_moments
 
 BETA = 0.7120          # BHH constant
-VEHICLE_SPEED_KMH = 30.0   # assumed shuttle speed for fleet/transit-time estimates
+from lib.constants import VEHICLE_SPEED_KMH   # physical speed (km/h), NOT the wv cost weight
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +205,7 @@ def _newton_T_star(
     discount: float = TSP_TRAVEL_DISCOUNT,
     T_min: float = 1e-3,
     T_max: float = 24.0,
+    speed_kmh: float = VEHICLE_SPEED_KMH,
     *,
     Lambda: Optional[float] = None,
     mass: Optional[float] = None,
@@ -225,9 +226,13 @@ def _newton_T_star(
     c_min, c_max = math.sqrt(T_min), math.sqrt(T_max)
 
     def g_prime(c):
+        # alpha_i * c is the TOUR IN KM, so the rider travel term must be
+        # divided by a speed to become a time.  It used to be divided by wv,
+        # which is a cost weight pinned to 1.0, leaving kilometres to be added
+        # to the wait term's hours.
         return (-2.0 * (K_i + F_i) * c ** -3
                 - alpha_provider * c ** -2
-                + (wr / wv) * alpha_i
+                + wr * alpha_i / speed_kmh
                 + 2.0 * wr * c)
 
     def g_double_prime(c):
