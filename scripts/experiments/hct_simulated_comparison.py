@@ -22,7 +22,8 @@ from real_case.inputs import (load_geodata, set_geodata_speeds,
                               load_probability_from_population,
                               load_baseline_assignment)
 from lib.crn import sample_demand_scenarios
-from lib.sim_metrics import simulate_batched, simulate_on_demand, UserOutcome
+from lib.sim_metrics import (simulate_batched, simulate_on_demand,
+                             simulate_fixed_route, UserOutcome, ProviderOutcome)
 from lib.baselines.base import evaluate_design
 from lib.baselines.base import _get_pos
 
@@ -48,6 +49,80 @@ def _district_map(geo, assignment, roots):
         if out[j] < 0:
             out[j] = root_idx[min(roots, key=lambda r: geo.get_dist(r, ids[j]))]
     return out
+
+
+
+def _hct_routes_km(geo, depot_km, routes_json='data/hct_routes.json'):
+    """HCT's own routes in the km frame the demand lives in.
+
+    Returns one dict per route with its stop positions, cycle time from the
+    published SecondsToNextStop, circuit length, and the stop nearest the depot.
+    """
+    import json as _json
+    from pyproj import Transformer
+    tr = Transformer.from_crs("EPSG:4326", "EPSG:2163", always_xy=True)
+    raw = _json.load(open(routes_json))
+    raw = raw if isinstance(raw, list) else raw.get('routes', raw)
+    out = []
+    for rt in raw:
+        stops = rt.get('Stops', [])
+        if not stops:
+            continue
+        xy = np.array([tr.transform(float(s['Longitude']), float(s['Latitude']))
+                       for s in stops], dtype=float) / 1000.0
+        cycle = sum(s.get('SecondsToNextStop', 0) for s in stops) / 3600.0
+        if cycle <= 0:
+            continue
+        seg = np.linalg.norm(np.diff(np.vstack([xy, xy[:1]]), axis=0), axis=1)
+        out.append(dict(name=rt.get('Description', '?'), stops=xy, cycle=cycle,
+                        length=float(seg.sum()),
+                        dest=int(np.argmin(np.linalg.norm(xy - depot_km, axis=1)))))
+    return out
+
+
+def _subset_scenarios(scen, keep):
+    """A DemandScenarios holding only the users for which keep(block_of) is True."""
+    import copy as _copy
+    sub = _copy.copy(scen)
+    sub.scenarios, sub.times, sub.block_of = [], [], []
+    for i in range(len(scen)):
+        m = keep(scen.block_of[i])
+        sub.scenarios.append(scen.scenarios[i][m])
+        sub.times.append(scen.times[i][m])
+        sub.block_of.append(scen.block_of[i][m])
+    return sub
+
+
+def simulate_incumbent_route(scen, geo, dmap, depot_km, horizon_h, speed_kmh,
+                             walk_kmh):
+    """HCT's incumbent, simulated as the route it actually is.
+
+    Users walk to the nearest stop on their district's route, wait for the
+    circulating vehicle, and ride the remaining arc to the hub; the vehicle
+    drives its circuit for the whole horizon whether or not anyone is aboard.
+
+    Modelling it instead as door-to-door batching at the route headway -- which
+    is what this script did before -- understated the incumbent by 67 minutes
+    (117.66 against 184.72). That version gave users a zero-length walk and a
+    near-direct tour in place of the circuit, so it flattered the service this
+    paper is arguing against.
+    """
+    routes = _hct_routes_km(geo, depot_km)
+    pooled = UserOutcome()
+    km = np.zeros(len(scen))
+    for k, rt in enumerate(routes):
+        sub = _subset_scenarios(scen, lambda blk, k=k: dmap[blk] == k)
+        u, p = simulate_fixed_route(sub, rt['stops'], rt['cycle'], rt['length'],
+                                    speed_kmh, walk_speed_kmh=walk_kmh,
+                                    destination_index=rt['dest'])
+        pooled.wait_h += u.wait_h
+        pooled.invehicle_h += u.invehicle_h
+        pooled.walk_h += u.walk_h
+        km += np.array(p.km_per_scenario)
+    prov = ProviderOutcome(horizon_h=horizon_h)
+    for v in km:
+        prov.add(float(v))
+    return pooled, prov, routes
 
 
 def main():
@@ -173,15 +248,23 @@ def main():
                 cyc[rt.get('Description', '?')] = sum(secs) / 3600.0
         headway = float(np.mean(list(cyc.values()))) if cyc else 2.5
         depot = _pos_km(geo, roots[0])
-        u, p = simulate_batched(scen, depot, dmap, [headway]*len(roots),
-                                VEHICLE_KMH, len(roots))
+        # Simulated as the route it actually is, not as door-to-door batching at
+        # the route headway: users walk to a stop and ride the circuit.
+        u, p, _routes = simulate_incumbent_route(
+            scen, geo, dmap, depot, args.horizon, VEHICLE_KMH, WALK_KMH)
         su = u.summary(); pr = p.rate_kmph()
         rows.append(dict(mode="Incumbent districts, route headway", n_users=len(u),
                          wait_min=su['wait_h'].mean*60, wait_se=su['wait_h'].se*60,
                          invehicle_min=su['invehicle_h'].mean*60,
-                         invehicle_se=su['invehicle_h'].se*60, walk_min=0.0,
+                         invehicle_se=su['invehicle_h'].se*60,
+                         # The incumbent is the ONLY mode with a walk, and it is
+                         # its second largest component; a hardcoded 0.0 here hid
+                         # 42 of its 185 minutes.
+                         walk_min=su['walk_h'].mean*60,
                          user_min=su['total_h'].mean*60, user_se=su['total_h'].se*60,
                          provider_kmph=pr.mean, provider_se=pr.se,
+                         route_cycles_h=[round(r['cycle'],3) for r in _routes],
+                         route_km=[round(r['length'],1) for r in _routes],
                          intervals=[round(headway,4)]*len(roots),
                          seconds=round(time.time()-t0,1)))
         print(f"[ok] incumbent: user {rows[-1]['user_min']:.2f} min, provider {pr.mean:.2f} km/h")
@@ -198,9 +281,14 @@ def main():
     print(f"\nsaved {out}\n")
 
     ok = [r for r in rows if 'error' not in r]
-    print(f"{'mode':<38}{'user min':>16}{'wait':>8}{'ride':>8}{'provider km/h':>18}")
+    # walk is shown because it is the incumbent's second largest component and is
+    # zero for every door-to-door mode; hiding it made the fixed route look far
+    # better than it is.
+    print(f"{'mode':<38}{'user min':>16}{'walk':>8}{'wait':>8}{'ride':>8}"
+          f"{'provider km/h':>18}")
     for r in sorted(ok, key=lambda x: x['user_min']):
         print(f"{r['mode'][:37]:<38}{r['user_min']:>9.2f} ±{r['user_se']:<5.2f}"
+              f"{r.get('walk_min', 0.0):>8.2f}"
               f"{r['wait_min']:>8.2f}{r['invehicle_min']:>8.2f}"
               f"{r['provider_kmph']:>11.2f} ±{r['provider_se']:<5.2f}")
 
