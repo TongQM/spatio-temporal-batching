@@ -61,7 +61,7 @@ class SpatialOnly(BaselineMethod):
         dispatch_intervals = {r: self.T_fixed for r in roots}
 
         return ServiceDesign(
-            name="SP-Lit",
+            name="Spatial-only",
             assignment=assignment,
             depot_id=depot_id,
             district_roots=list(roots),
@@ -86,6 +86,6 @@ class SpatialOnly(BaselineMethod):
             Lambda, wr, wv, beta, road_network,
         )
         return EvaluationResult(
-            name="SP-Lit",
+            name="Spatial-only",
             **{k: v for k, v in result.__dict__.items() if k != 'name'},
         )

@@ -354,7 +354,7 @@ def _recursive_partition(
 
 
 # ---------------------------------------------------------------------------
-# Continuous-space last-mile simulation for SP-Lit
+# Continuous-space last-mile simulation for Spatial-only
 # ---------------------------------------------------------------------------
 
 def _simulate_carlsson_design(
@@ -650,7 +650,7 @@ class CarlssonPartition(BaselineMethod):
                     for b in assigned_blocks:
                         d_omega = np.maximum(d_omega, Omega_dict.get(b, np.zeros_like(ref)))
                     F_i = J_function(d_omega)
-                # Same capacity clip the joint methods get. Without it SP-Lit
+                # Same capacity clip the joint methods get. Without it Spatial-only
                 # optimised unconstrained while Joint was clipped, so the
                 # comparison handicapped Joint by a constraint the model applies
                 # to both.

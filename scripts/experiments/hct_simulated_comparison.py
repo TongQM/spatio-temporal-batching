@@ -83,7 +83,7 @@ def main():
     # ---- designs that produce districts + dispatch intervals ---------------
     for label, method in (("Joint-DRO", JointDRO()),
                           ("Joint-Nom", JointNom()),
-                          ("SP-Lit (Carlsson)", CarlssonPartition())):
+                          ("Spatial-only (Carlsson)", CarlssonPartition())):
         try:
             t0 = time.time()
             d = method.design(geo, prob, {}, lambda w: 0.0, K,

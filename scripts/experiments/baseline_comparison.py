@@ -2,7 +2,7 @@
 """
 Baseline comparison experiment.
 
-Runs all service-design baselines (FR, OD, TP-Lit, SP-Lit, Joint-Nom, Joint-DRO)
+Runs all service-design baselines (FR, OD, Temporal-only, Spatial-only, Joint-Nom, Joint-DRO)
 and saves a JSON result file under a uniquely-named output folder so that
 different experiment configurations never overwrite each other.
 
@@ -198,7 +198,7 @@ def run_baseline(method, name, geodata, prob_dict, Omega_dict, J_function,
         )
         print("simulating …", end=" ", flush=True)
 
-        # Methods with custom simulation (e.g. TP-Lit ADP+VRP)
+        # Methods with custom simulation (e.g. Temporal-only ADP+VRP)
         if hasattr(method, 'custom_simulate'):
             result = method.custom_simulate(
                 design, geodata, prob_dict, Omega_dict, J_function,
@@ -264,18 +264,18 @@ def parse_args():
     p.add_argument('--use_odd', action='store_true',
                    help='Enable nonzero ODD costs (default: disabled, ODD cost = 0)')
     p.add_argument('--rs_iters', type=int, default=100,
-                   help='Random-search iterations for SP-Lit / Joint baselines')
+                   help='Random-search iterations for Spatial-only / Joint baselines')
     p.add_argument('--T_fixed', type=float, default=0.5,
-                   help='Fixed headway for FR and SP-Lit (hours)')
+                   help='Fixed headway for FR and Spatial-only (hours)')
     p.add_argument('--delta', type=float, default=1.0,
                    help='Max detour deviation for FR-Detour (km)')
-    # TP-Lit parameters
+    # Temporal-only parameters
     p.add_argument('--tp_candidates', type=int, default=25,
-                   help='Number of random candidate locations for TP-Lit (0 = use geodata blocks)')
+                   help='Number of random candidate locations for Temporal-only (0 = use geodata blocks)')
     p.add_argument('--tp_region_km', type=float, default=4.5,
-                   help='Upper bound of square region for TP-Lit candidate locations (km)')
+                   help='Upper bound of square region for Temporal-only candidate locations (km)')
     p.add_argument('--tp_region_low', type=float, default=-0.5,
-                   help='Lower bound of square region for TP-Lit candidate locations (km)')
+                   help='Lower bound of square region for Temporal-only candidate locations (km)')
     # FR parameters
     p.add_argument('--fr_n_checkpoints', type=int, default=10,
                    help='Number of checkpoint locations for FR baselines')
@@ -343,8 +343,8 @@ def main():
     fr_lambda = args.fr_lambda if args.fr_lambda is not None else args.Lambda
     fr_wr = args.fr_wr if args.fr_wr is not None else args.wr
 
-    # -- Spatial group 3: TP-Lit (self-contained random candidates) ---------
-    # TP-Lit generates its own candidate locations internally when
+    # -- Spatial group 3: Temporal-only (self-contained random candidates) ---------
+    # Temporal-only generates its own candidate locations internally when
     # n_candidates > 0. It still receives geodata for the interface but
     # ignores it. We pass grid geodata as a placeholder.
     tp_geodata, tp_prob, tp_omega = grid_geodata, grid_prob, grid_omega
@@ -366,10 +366,10 @@ def main():
         ("Multi-FR-Detour (Jacquillat)",
          FRDetour(delta=args.delta, max_iters=args.rs_iters),
          fr_geodata, fr_prob, fr_omega, args.districts, fr_lambda, fr_wr),
-        ("SP-Lit (Carlsson)",
+        ("Spatial-only (Carlsson)",
          CarlssonPartition(T_fixed=args.T_fixed),
          grid_geodata, grid_prob, grid_omega, args.districts, args.Lambda, args.wr),
-        ("TP-Lit (Liu)",
+        ("Temporal-only (Liu)",
          TemporalOnly(n_candidates=args.tp_candidates,
                       region_km=args.tp_region_km,
                       region_low=args.tp_region_low),
@@ -394,7 +394,7 @@ def main():
     if args.mode == 'synthetic':
         print(f"  grid={args.grid_size}x{args.grid_size} (partition/VCC/OD), "
               f"FR: {args.fr_n_checkpoints} checkpoints + {args.fr_n_stops} stops, "
-              f"TP-Lit: {args.tp_candidates} candidates")
+              f"Temporal-only: {args.tp_candidates} candidates")
     print()
 
     results = []
@@ -442,7 +442,7 @@ def main():
         "fr_seed":        args.fr_seed,
         "fr_lambda":      fr_lambda,
         "fr_wr":          fr_wr,
-        # TP-Lit-specific
+        # Temporal-only-specific
         "tp_candidates":  args.tp_candidates,
         "tp_region":      [args.tp_region_low, args.tp_region_km],
     }

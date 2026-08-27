@@ -29,8 +29,8 @@ from scripts.experiments.baseline_cloud_sweep import (
 from matplotlib.lines import Line2D
 
 
-ORDER = ["Joint-Nom", "Joint-DRO", "SP-Lit (Carlsson)",
-         "Multi-FR (Jacquillat)", "TP-Lit (Liu)", "VCC", "OD"]
+ORDER = ["Joint-Nom", "Joint-DRO", "Spatial-only (Carlsson)",
+         "Multi-FR (Jacquillat)", "Temporal-only (Liu)", "VCC", "OD"]
 
 
 def lighten(c, a):

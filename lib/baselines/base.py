@@ -216,7 +216,7 @@ def _newton_T_star(
 
     When the chance-constraint inputs are supplied, the unconstrained minimiser
     is clipped by the capacity constraint, exactly as lib/algorithm.py does for
-    the joint methods.  Without this, SP-Lit optimised unconstrained while
+    the joint methods.  Without this, Spatial-only optimised unconstrained while
     Joint was clipped, so our own method was handicapped by a constraint the
     model applies to both.  See appendix:evalPhi step 2: the capacity constraint
     bounds C_i alone (V_i cancels from the per-vehicle load), so the constrained
@@ -282,7 +282,7 @@ def _get_pos_road_aware(geodata, block_id: str) -> Tuple[float, float]:
     a road-distance matrix is attached. Falls back to ``_get_pos`` (Euclidean
     EPSG:2163 metres) otherwise.
 
-    Use this in baseline routing helpers (Multi-FR, TP-Lit) that compute
+    Use this in baseline routing helpers (Multi-FR, Temporal-only) that compute
     pairwise distances via ``np.linalg.norm`` and want road-aware behaviour
     automatically.
     """

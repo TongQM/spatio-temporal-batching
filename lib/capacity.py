@@ -3,13 +3,13 @@
 WHY
 ---
 Vehicle capacity was set independently by each baseline, and the values had
-drifted apart: TP-Lit used 20, FR-Detour 15, the joint methods 12, VCC 3, while
-SP-Lit, spatial-only and fixed-route had no capacity concept at all.  A service
+drifted apart: Temporal-only used 20, FR-Detour 15, the joint methods 12, VCC 3, while
+Spatial-only, spatial-only and fixed-route had no capacity concept at all.  A service
 comparison run that way is not a comparison of service designs, it is partly a
 comparison of how big each author's vehicle was.
 
 The gap is not cosmetic.  On the 5x5 grid at Lambda=300 with three districts,
-SP-Lit's fixed T=0.5 h implies 50 users in one dispatch and TP-Lit's T=0.25 h
+Spatial-only's fixed T=0.5 h implies 50 users in one dispatch and Temporal-only's T=0.25 h
 implies 25, against a 12-seat vehicle.  Both scored well below the joint design,
 which respected the constraint and paid for it.  Screening the two literature
 methods at the same capacity is what makes that comparison honest.

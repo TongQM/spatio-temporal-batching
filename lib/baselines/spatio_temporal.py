@@ -140,7 +140,7 @@ def _joint_design(
         )
 
     # Capacity has to be threaded from the caller, not left at Partition's
-    # default: every baseline had drifted to its own vehicle size (TP-Lit 20,
+    # default: every baseline had drifted to its own vehicle size (Temporal-only 20,
     # FR-Detour 15, VCC 3, here 12), which made the service comparison partly a
     # comparison of vehicle sizes.  The sweep now pins one value for all of them.
     partition = Partition(opt_geodata, num_districts, opt_prob, epsilon=epsilon,

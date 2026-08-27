@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run regime sweep for fast baselines on each city.
-# Slow baselines (TP-Lit, Multi-FR) excluded; can be added later.
+# Slow baselines (Temporal-only, Multi-FR) excluded; can be added later.
 # (Avoids associative arrays for compatibility with macOS bash 3.x)
 
 set -euo pipefail

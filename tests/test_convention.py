@@ -6,7 +6,7 @@ mode has to report provider travel in the same units.  base.py previously
 weighted its provider terms by district demand mass while fully_od, vcc,
 carlsson and fr_detour all reported totals, which understated the joint
 methods' provider cost by roughly the district count and reversed at least one
-published comparison (Joint vs SP-Lit).
+published comparison (Joint vs Spatial-only).
 
 Run:  python tests/test_convention.py
 """

@@ -42,8 +42,8 @@ SERVICE_PALETTE = {
     "Joint-Nom":              "#9467bd",
     "Joint-DRO":              "#8c564b",
     "Multi-FR (Jacquillat)":  "#1f77b4",
-    "SP-Lit (Carlsson)":      "#ff7f0e",
-    "TP-Lit (Liu)":           "#d62728",
+    "Spatial-only (Carlsson)":      "#ff7f0e",
+    "Temporal-only (Liu)":           "#d62728",
     "VCC":                    "#e377c2",
     "OD":                     "#7f7f7f",
 }
@@ -276,7 +276,7 @@ def _design_baseline(name, g, prob, omega, Lambda, wr, wv):
 PARTITION_BASELINES = {
     "joint_nom":  ("Joint-Nom",         _draw_partition),
     "joint_dro":  ("Joint-DRO",         _draw_partition),
-    "sp_lit":     ("SP-Lit (Carlsson)", _draw_partition),
+    "sp_lit":     ("Spatial-only (Carlsson)", _draw_partition),
 }
 SCHED_BASELINES = {
     "multi_fr":   ("Multi-FR (Jacquillat)", _draw_fr),

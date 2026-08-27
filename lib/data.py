@@ -189,7 +189,7 @@ class GeoData:
 
         # MDS embed road distances into 2D so Euclidean over embedded positions
         # approximates road km. Useful for baselines that use np.linalg.norm
-        # internally (Multi-FR, TP-Lit, VCC).
+        # internally (Multi-FR, Temporal-only, VCC).
         try:
             from sklearn.manifold import MDS
             mds = MDS(

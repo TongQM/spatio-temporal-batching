@@ -8,7 +8,7 @@ Supports finite fleet with queueing:
     in queue when all vehicles are busy.
   - When ``fleet_size_grid`` is supplied, the method sweeps over the grid
     per call and keeps the fleet size that minimises total cost at the
-    given (Lambda, wr, wv, fleet_cost_rate), analogous to SP-Lit's T*
+    given (Lambda, wr, wv, fleet_cost_rate), analogous to Spatial-only's T*
     optimisation.
 """
 from __future__ import annotations

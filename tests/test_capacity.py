@@ -55,7 +55,7 @@ def test_load_is_lambda_times_mass_times_interval():
 def test_the_sp_lit_case_is_rejected_at_q12():
     """The concrete case that motivated this: 50 users into a 12-seat vehicle.
 
-    Lambda=300 over 3 equal districts is 100 arrivals/h each; SP-Lit's fixed
+    Lambda=300 over 3 equal districts is 100 arrivals/h each; Spatial-only's fixed
     T=0.5 h therefore collects 50 per dispatch.
     """
     d = _Design({'a': 0.5, 'c': 0.5})
@@ -114,7 +114,7 @@ def test_every_baseline_accepts_the_capacity_argument_the_sweep_passes():
     VCC and the joint methods take `vehicle_capacity` -- and there is no single
     spelling that works everywhere. Passing the wrong one is a TypeError raised
     only when that service's first cell runs, which in a long sweep is hours in:
-    `vehicle_capacity` on TemporalOnly killed all nine TP-Lit cells and was not
+    `vehicle_capacity` on TemporalOnly killed all nine Temporal-only cells and was not
     noticed until the run was 58/72 through.
 
     Constructing each class with what the sweep sends is cheap and catches it
@@ -159,7 +159,7 @@ def test_joint_methods_forward_capacity_to_the_solver():
 if __name__ == "__main__":
     print("shared capacity screen")
     check("load = Lambda * mass * interval", test_load_is_lambda_times_mass_times_interval)
-    check("SP-Lit's 50-user dispatch rejected at Q=12", test_the_sp_lit_case_is_rejected_at_q12)
+    check("Spatial-only's 50-user dispatch rejected at Q=12", test_the_sp_lit_case_is_rejected_at_q12)
     check("boundary interval accepted", test_joint_style_interval_passes_at_q12)
     check("capacity changes the verdict", test_capacity_changes_the_verdict)
     check("fixed route is not-applicable", test_fixed_route_is_not_applicable_rather_than_feasible)

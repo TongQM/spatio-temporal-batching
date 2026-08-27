@@ -14,7 +14,7 @@ interpretation, directly comparable across baselines.
 
 Hyperparameter view (``--view hyper``, diagnostic)
 --------------------------------------------------
-Sweep per-baseline hyperparameters (fleet for FR, T for SP-Lit, K for Joint,
+Sweep per-baseline hyperparameters (fleet for FR, T for Spatial-only, K for Joint,
 etc.). Useful to see each method's own Pareto shape, but NOT apples-to-apples
 across baselines: different knobs span different axes of the cost plane.
 
@@ -44,8 +44,8 @@ Regime-responsiveness of each baseline at design time
 Not every baseline re-optimizes its design when ``(Λ, wr)`` changes:
 
   Multi-FR / Multi-FR-Detour   : Λ ✓   wr/wv ✓   (Benders master)
-  SP-Lit (Carlsson)            : Λ ✗   wr/wv ✗   (uses fixed T_fixed)
-  TP-Lit (Liu)                 : Λ ✓   wr/wv ~   (Λ·T drives fleet sizing)
+  Spatial-only (Carlsson)            : Λ ✗   wr/wv ✗   (uses fixed T_fixed)
+  Temporal-only (Liu)                 : Λ ✓   wr/wv ~   (Λ·T drives fleet sizing)
   Joint-Nom / Joint-DRO        : Λ ✓   wr/wv ✓   (Newton T* uses wr/wv)
   VCC                          : Λ ✓   wr/wv ✗   (Λ drives planning horizon)
   OD (FullyOD)                 : Λ ✗   wr/wv ✗   (fixed T_min)
@@ -114,8 +114,8 @@ from lib.baselines import (
 SERVICE_STYLES = {
     "Multi-FR (Jacquillat)": dict(color="#1f77b4", marker="s"),
     "Multi-FR-Detour (Jacquillat)": dict(color="#2ca02c", marker="D"),
-    "SP-Lit (Carlsson)": dict(color="#ff7f0e", marker="^"),
-    "TP-Lit (Liu)": dict(color="#d62728", marker="v"),
+    "Spatial-only (Carlsson)": dict(color="#ff7f0e", marker="^"),
+    "Temporal-only (Liu)": dict(color="#d62728", marker="v"),
     "Joint-Nom": dict(color="#9467bd", marker="o"),
     "Joint-DRO": dict(color="#8c564b", marker="p"),
     "VCC": dict(color="#e377c2", marker="*"),
@@ -497,8 +497,8 @@ def _parse_args() -> argparse.Namespace:
         default=12.0,
         help=(
             "Seats per vehicle, applied to EVERY service. Each baseline used to "
-            "carry its own value (TP-Lit 20, FR-Detour 15, Joint 12, VCC 3, and "
-            "SP-Lit / spatial-only / fixed-route none at all), which made the "
+            "carry its own value (Temporal-only 20, FR-Detour 15, Joint 12, VCC 3, and "
+            "Spatial-only / spatial-only / fixed-route none at all), which made the "
             "comparison partly a comparison of vehicle sizes. Methods that take "
             "the interval as exogenous are screened against this instead: any "
             "swept combo implying more than lambda_bar(Q,eps) users per dispatch "
@@ -780,7 +780,7 @@ def _build_service_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             ),
         },
         "sp_lit": {
-            "display_name": "SP-Lit (Carlsson)",
+            "display_name": "Spatial-only (Carlsson)",
             "data_group": "grid",
             "base_lambda": args.Lambda,
             "base_wr": args.wr,
@@ -794,7 +794,7 @@ def _build_service_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             "make_method": lambda s: CarlssonPartition(T_fixed=float(s["T_fixed"])),
         },
         "tp_lit": {
-            "display_name": "TP-Lit (Liu)",
+            "display_name": "Temporal-only (Liu)",
             "data_group": "tp",
             "base_lambda": args.Lambda,
             "base_wr": args.wr,
@@ -939,8 +939,8 @@ class _PartitionKSweep:
         self.k_grid = list(k_grid)
         self.ctor_grid = dict(ctor_grid) if ctor_grid else {}
         # Shared capacity screen.  Methods that take their interval as exogenous
-        # (SP-Lit's T_fixed, TP-Lit's) never check whether the resulting batch
-        # fits in a vehicle, so at Lambda=300 SP-Lit's T=0.5 h implies 50 users
+        # (Spatial-only's T_fixed, Temporal-only's) never check whether the resulting batch
+        # fits in a vehicle, so at Lambda=300 Spatial-only's T=0.5 h implies 50 users
         # per dispatch against a 12-seat vehicle.  Screening every combo at one
         # capacity is what makes the sweep a comparison of designs rather than
         # of whose vehicle was biggest.  None disables the screen.
@@ -1219,7 +1219,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             ),
         },
         "sp_lit": {
-            "display_name": "SP-Lit (Carlsson)",
+            "display_name": "Spatial-only (Carlsson)",
             "data_group": "grid",
             "base_lambda": first_lambda,
             "base_wr": first_wr,
@@ -1236,7 +1236,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             ),
         },
         "tp_lit": {
-            "display_name": "TP-Lit (Liu)",
+            "display_name": "Temporal-only (Liu)",
             "data_group": "tp",
             "base_lambda": first_lambda,
             "base_wr": first_wr,
@@ -1244,14 +1244,14 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             "settings": list(shared_settings),
             "make_method": lambda s: _PartitionKSweep(
                 TemporalOnly,
-                k_grid=[int(args.districts)],  # TP-Lit ignores K, pass once
+                k_grid=[int(args.districts)],  # Temporal-only ignores K, pass once
                 ctor_grid={
                     "T_fixed": [0.15, 0.5],
                     "max_fleet": [30, 100],
                 },
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
                 # TemporalOnly's own argument is `capacity`, not
-                # `vehicle_capacity`; the wrong name here failed all nine TP-Lit
+                # `vehicle_capacity`; the wrong name here failed all nine Temporal-only
                 # cells with a TypeError partway through a sweep.
                 capacity=int(args.vehicle_capacity),
                 # n_candidates=0 → fall back to real BG centroids and

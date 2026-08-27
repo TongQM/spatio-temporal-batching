@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Full per-city regime sweep with population-weighted demand.
-# Runs all 7 baselines (fast 5 + Multi-FR + reduced-grid TP-Lit).
+# Runs all 7 baselines (fast 5 + Multi-FR + reduced-grid Temporal-only).
 # Resumable: per-setting JSON cache means restarts don't lose progress.
 #
 # Compatible with macOS bash 3.x (no associative arrays).

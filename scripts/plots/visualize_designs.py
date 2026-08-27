@@ -3,11 +3,11 @@
 Each service mode gets a visualization matching its operational model:
   - Fixed-route (Multi-FR, Multi-FR-Detour):
         closed depot→checkpoint→depot loops + shaded service corridors
-  - Carlsson partition (SP-Lit):
+  - Carlsson partition (Spatial-only):
         continuous-space partition + TSP tours
   - Partition-based (Joint-Nom, Joint-DRO):
         colored districts + depot-originating TSP tours
-  - Temporal-only (TP-Lit):
+  - Temporal-only (Temporal-only):
         one dispatch wave with sampled demand + serving tour
   - VCC:  sampled depot-origin requests + coordinated non-partition fleet
   - On-demand (OD):  sample direct-service trips from depot
@@ -109,8 +109,8 @@ designs = {
 
 # Other baselines use regular grid
 grid_baselines = [
-    ("SP-Lit",          CarlssonPartition(T_fixed=T_FIXED)),
-    ("TP-Lit",          TemporalOnly(n_candidates=25, region_low=-0.5, region_km=4.5)),
+    ("Spatial-only",          CarlssonPartition(T_fixed=T_FIXED)),
+    ("Temporal-only",          TemporalOnly(n_candidates=25, region_low=-0.5, region_km=4.5)),
     ("Joint-Nom",       JointNom(max_iters=RS_ITERS)),
     ("Joint-DRO",       JointDRO(epsilon=EPS, max_iters=RS_ITERS)),
     ("VCC",             VCC(fleet_size=30)),
@@ -345,7 +345,7 @@ def _plot_fixed_route(ax, design, title):
 
 # ── Carlsson: continuous partition + TSP tours ───────────────────────────
 def _plot_carlsson(ax, design, title):
-    """SP-Lit: continuous-space partition background + 2-opt TSP tours.
+    """Spatial-only: continuous-space partition background + 2-opt TSP tours.
 
     Carlsson's partition divides continuous 2D space via ham-sandwich cuts.
     Demand arises anywhere in the region (continuous density), not at
@@ -415,9 +415,9 @@ def _plot_carlsson(ax, design, title):
     _setup_axes(ax, title, f"{n_d} regions, {_t_str(design)}")
 
 
-# ── Temporal-only: TP-Lit ────────────────────────────────────────────────
+# ── Temporal-only: Temporal-only ────────────────────────────────────────────────
 def _plot_temporal(ax, design, title):
-    """TP-Lit: random candidate locations + dispatch waves with demand + VRP routes.
+    """Temporal-only: random candidate locations + dispatch waves with demand + VRP routes.
 
     Following the paper, the set of potential customer locations
     I = {1, ..., I} are uniformly distributed random points in a square
@@ -427,8 +427,8 @@ def _plot_temporal(ax, design, title):
       - per-wave active subset with order quantities
       - per-wave VRP routes from the depot
     """
-    # Use the TP-Lit method's own candidate locations (random point cloud)
-    tp_method = methods.get("TP-Lit")
+    # Use the Temporal-only method's own candidate locations (random point cloud)
+    tp_method = methods.get("Temporal-only")
     if tp_method is not None and tp_method._candidate_pos_km is not None:
         cand_pos = tp_method._candidate_pos_km
         cand_probs = tp_method._candidate_probs

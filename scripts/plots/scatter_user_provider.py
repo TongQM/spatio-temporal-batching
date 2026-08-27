@@ -49,8 +49,8 @@ provider_cost_component = np.array([r["provider"]["provider_cost"] for r in resu
 def _short(n):
     if "Multi-FR-Detour" in n: return "FR-Detour"
     if "Multi-FR" in n:        return "Multi-FR"
-    if "SP-Lit" in n:          return "SP-Lit"
-    if "TP-Lit" in n:          return "TP-Lit"
+    if "Spatial-only" in n:          return "Spatial-only"
+    if "Temporal-only" in n:          return "Temporal-only"
     return n.split("(")[0].strip()
 
 short_names = [_short(n) for n in names]
@@ -63,8 +63,8 @@ def _fmt_sig(value, sig=3):
 style_map = {
     "Multi-FR (Jacquillat)":         dict(marker="s",  color="#1f77b4", ms=10),
     "Multi-FR-Detour (Jacquillat)":  dict(marker="D",  color="#2ca02c", ms=10),
-    "SP-Lit (Carlsson)":             dict(marker="^",  color="#ff7f0e", ms=11),
-    "TP-Lit (Liu)":                  dict(marker="v",  color="#d62728", ms=11),
+    "Spatial-only (Carlsson)":             dict(marker="^",  color="#ff7f0e", ms=11),
+    "Temporal-only (Liu)":                  dict(marker="v",  color="#d62728", ms=11),
     "Joint-Nom":                     dict(marker="o",  color="#9467bd", ms=10),
     "Joint-DRO":                     dict(marker="p",  color="#8c564b", ms=10),
     "VCC":                           dict(marker="*",  color="#e377c2", ms=13),
@@ -89,8 +89,8 @@ offsets = {
     "VCC":       (8,  10),
     "Joint-Nom": (-8, 10),
     "Joint-DRO": (8,  10),
-    "SP-Lit":    (8,  -14),
-    "TP-Lit":    (8,  10),
+    "Spatial-only":    (8,  -14),
+    "Temporal-only":    (8,  10),
     "OD":        (-8, 10),
 }
 

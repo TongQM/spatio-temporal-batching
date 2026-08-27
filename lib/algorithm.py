@@ -552,8 +552,21 @@ class Partition:
             #
             # NOTE: under DRO the worst-case share, not the nominal one, is
             # arguably what belongs here.  That is a modelling choice; whichever
-            # is used has to be a probability.
-            _district_mass = float(sum(prob_dict.get(b, 0.0) for b in assigned_blocks))
+            # x_l is the SQUARE ROOT of the worst-case mass at block l: the CQCP
+            # constrains sum_j x_j^2 <= 1 and couples sum_j y_jl >= x_l^2 against
+            # the transport plan, so x_l^2 is the mass and the objective
+            # sum_j x_j sqrt(A_j) = sum_j sqrt(m_j A_j) is the BHH sqrt-integral.
+            # The district mass is therefore sum_j (x*_ji)^2, exactly as
+            # equ:Phireturnchance in the appendix writes it.
+            #
+            # The original code summed x_star without squaring, giving 2.90 where
+            # the mass is 0.29 -- a factor of 10 on this instance -- which made the
+            # capacity bound that much too tight and forced C_i to about 30 seconds.
+            # Reading it from prob_dict instead was also wrong: that is the NOMINAL
+            # mass, whereas the constraint is meant to hold against the worst-case
+            # distribution, so the two differ for Joint-DRO (they coincide only at
+            # epsilon = 0).
+            _district_mass = float(np.sum((x_star ** 2) * z_assignment))
             if _district_mass > 0:
                 _cap_bound = lambda_bar(_capacity, _chance_eps) / (Lambda * _district_mass)
                 if ci_star**2 > _cap_bound:

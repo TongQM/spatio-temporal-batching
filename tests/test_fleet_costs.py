@@ -71,7 +71,7 @@ class FleetCostTests(unittest.TestCase):
 
     def test_temporal_only_uses_metadata_fleet_for_fixed_cost(self):
         design = ServiceDesign(
-            name="TP-Lit",
+            name="Temporal-only",
             depot_id="B0",
             service_mode="temporal",
             service_metadata={

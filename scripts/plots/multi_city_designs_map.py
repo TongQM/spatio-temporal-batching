@@ -294,9 +294,9 @@ def draw_vcc(ax, g, design, color="#e377c2", rn=None):
 
 
 def draw_tp_lit(ax, g, design, prob, Lambda, wr, rn=None, n_waves=3):
-    """TP-Lit: depot + realized VRP routes from multiple dispatch waves.
+    """Temporal-only: depot + realized VRP routes from multiple dispatch waves.
 
-    TP-Lit's design persists only depot + fleet + dispatch interval; the
+    Temporal-only's design persists only depot + fleet + dispatch interval; the
     actual routes are realized per scenario in evaluation. We sample
     ``n_waves`` independent dispatches (different RNG seeds) and plot
     each wave's vehicle routes color-coded by wave so the reader can
@@ -384,11 +384,11 @@ def draw_tp_lit(ax, g, design, prob, Lambda, wr, rn=None, n_waves=3):
 BASELINE_SPECS = [
     ("Joint-Nom",  lambda: JointNom(max_iters=20),                                  "partition"),
     ("Joint-DRO",  lambda: JointDRO(epsilon=0.5, max_iters=20),                     "partition"),
-    ("SP-Lit",     lambda: CarlssonPartition(T_fixed=0.5),                          "partition"),
+    ("Spatial-only",     lambda: CarlssonPartition(T_fixed=0.5),                          "partition"),
     ("Multi-FR",   lambda: FRDetour(delta=0.0, max_fleet=5, max_iters=3, n_saa=10,
                                      max_cg_iters=10,
                                      T_values=[0.25, 0.5, 1.0], name="Multi-FR"),    "fr"),
-    ("TP-Lit",     lambda: TemporalOnly(n_candidates=0, T_fixed=0.5,
+    ("Temporal-only",     lambda: TemporalOnly(n_candidates=0, T_fixed=0.5,
                                          n_eval_scenarios=10),                       "tp_lit"),
     ("VCC",        lambda: VCC(fleet_size=20, max_walk_km=0.3),                     "vcc"),
     ("OD",         lambda: FullyOD(fleet_size=15),                                   "od"),

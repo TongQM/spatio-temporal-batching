@@ -941,7 +941,7 @@ class TemporalOnly(BaselineMethod):
               f"H^s/period={best_cost:.4f}")
 
         return ServiceDesign(
-            name="TP-Lit",
+            name="Temporal-only",
             assignment=None,
             depot_id=f"candidate_{depot_idx}",
             district_roots=[],
