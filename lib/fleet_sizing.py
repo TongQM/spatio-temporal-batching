@@ -239,8 +239,21 @@ def optimal_fleet_from_moments(
     cap_bound = (lambda_bar(Q, eps) / denom) if denom > 0 else float("inf")
     capacity_binding = C_star > cap_bound
 
+    # Proposition thm:fleet_lb defines Qbar with the CONDITIONAL density f^{P_i},
+    # normalised to integrate to 1 over the district, while the demand term uses
+    # the region-wide f integrated over P_i (= mass).  Callers supply the
+    # region-wide integral, so convert: f^{P_i} = f / mass gives
+    # int sqrt(f^{P_i}) = int sqrt(f) / sqrt(mass).
+    #
+    # Without this Qbar came out 1/mass too large -- 27.9 against a true district
+    # capacity of 9.3 -- and lambda_bar(Qbar) then lost the min{} to the capacity
+    # term, so the return-time constraint stopped binding at all and the binary
+    # search returned V=1 everywhere.  Simulated, that gave a 19.0 min tour against
+    # a 14.4 min headway: rho = 1.32, a queue growing 4.6 min per cycle.
+    cond_sqrt_integral = (sqrt_integral / math.sqrt(mass)) if mass > 0 else sqrt_integral
+
     def feasible(V: int) -> bool:
-        Qb = q_bar_from_moments(C_star * V, K_i, speed, beta, sqrt_integral)
+        Qb = q_bar_from_moments(C_star * V, K_i, speed, beta, cond_sqrt_integral)
         if Qb < 0:
             return False
         if denom <= 0:
@@ -270,6 +283,6 @@ def optimal_fleet_from_moments(
         "sqrt_integral": sqrt_integral,
         "cap_bound": cap_bound,
         "capacity_binding": capacity_binding,
-        "q_bar": q_bar_from_moments(T, K_i, speed, beta, sqrt_integral),
+        "q_bar": q_bar_from_moments(T, K_i, speed, beta, cond_sqrt_integral),
         "basis": "proposition thm:fleet_lb",
     }

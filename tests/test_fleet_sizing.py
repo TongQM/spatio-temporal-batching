@@ -1,3 +1,4 @@
+import math
 #!/usr/bin/env python3
 """Tests for lib/fleet_sizing.py against the manuscript definitions.
 
@@ -137,7 +138,14 @@ def test_moments_binary_search_equals_scan():
         denom = Lam * mass
 
         def feas(v):
-            Qb = q_bar_from_moments(C * v, K, 18.710765208297367, 0.7120, sq)
+            # Proposition thm:fleet_lb builds Qbar from the CONDITIONAL density
+            # f^{P_i} = f / mass, so the region-wide sqrt-integral the caller
+            # supplies must be divided by sqrt(mass). The scan mirrors the
+            # implementation here on purpose; the invariant under test is that
+            # the binary search returns the SMALLEST feasible V, not what the
+            # feasibility formula is. test_two_q_bar_paths_agree pins the formula.
+            Qb = q_bar_from_moments(C * v, K, 18.710765208297367, 0.7120,
+                                    sq / math.sqrt(mass))
             return False if Qb < 0 else (C <= lambda_bar(Qb, eps) / denom)
 
         scan = next((v for v in range(1, 513) if feas(v)), 0)
@@ -145,6 +153,37 @@ def test_moments_binary_search_equals_scan():
         if V > 0:
             tested += 1
     assert tested > 20, f"too few feasible cases ({tested})"
+
+
+def test_two_q_bar_paths_agree():
+    """q_bar (from x*) and q_bar_from_moments must give the same Qbar.
+
+    They are two spellings of the same quantity and had drifted apart: q_bar
+    carries sum(x^2)/(sum(x))^2, which IS the conditional-density normalisation
+    of Proposition thm:fleet_lb, while q_bar_from_moments took a region-wide
+    sqrt-integral and never divided by sqrt(mass). That made the moments path
+    1/mass too generous -- 27.9 against a true district capacity of 9.3 on the
+    toy grid -- so lambda_bar(Qbar) lost the min{} to the capacity term, the
+    return-time constraint stopped binding, and the fleet search returned V=1
+    everywhere it should have returned more.
+    """
+    rng = np.random.default_rng(11)
+    for _ in range(60):
+        n = int(rng.integers(2, 9))
+        m = rng.random(n); m = m / m.sum() * float(rng.uniform(0.1, 1.0))
+        x = np.sqrt(m)                       # x_j = sqrt(mass_j)
+        area = 1.0                           # q_bar carries no area term
+        T = float(rng.uniform(0.2, 2.0)); K = float(rng.uniform(0.0, 3.0))
+        speed, beta = 18.710765208297367, 0.7120
+        if speed * T - K <= 0:
+            continue
+        mass = float(np.sum(x ** 2))
+        region_sqrt_integral = float(np.sum(x)) * math.sqrt(area)
+        a = q_bar(T, K, speed, beta, x)
+        b = q_bar_from_moments(T, K, speed, beta,
+                               region_sqrt_integral / math.sqrt(mass))
+        assert abs(a - b) / max(abs(a), 1e-12) < 1e-9, (
+            f"q_bar paths disagree: {a:.6f} vs {b:.6f}")
 
 
 def test_capacity_binding_flag():
@@ -169,6 +208,7 @@ if __name__ == "__main__":
     check("binary search == linear scan", test_binary_search_equals_linear_scan)
     check("eps validated", test_eps_must_be_valid)
     check("moments binary search == scan", test_moments_binary_search_equals_scan)
+    check("two q_bar paths agree", test_two_q_bar_paths_agree)
     check("capacity binding flag", test_capacity_binding_flag)
     print()
     if _fail:
