@@ -75,19 +75,42 @@ def test_wait_formulas_agree():
 
 
 def test_round_trip_linehaul_everywhere():
-    """No source file may compute a one-way depot distance as K_i."""
+    """K_i must be the ROUND-TRIP depot-to-district distance, everywhere.
+
+    Checked two ways. First behaviourally, on the shared helper: a source scan
+    can only ever approximate this, and the old scan approximated it by
+    requiring a literal "2" in the expression -- which flagged the named helper
+    as one-way the moment the arithmetic moved behind a function.
+
+    Then by source, to catch a site that recomputes K_i inline instead of
+    calling the helper. Using the one-way distance halves the linehaul term and
+    corrupts the dispatch interval it is chosen against, so it is worth pinning.
+    """
     import pathlib, re
+    from lib.moments import round_trip_linehaul
+
+    class _Geo:
+        short_geoid_list = ['d', 'a', 'b']
+        _d = {('d', 'a'): 3.0, ('d', 'b'): 7.5}
+        def get_dist(self, x, y):
+            return self._d[(x, y)]
+
+    k = round_trip_linehaul(_Geo(), 'd', ['a', 'b'])
+    assert abs(k - 6.0) < 1e-12, f"helper is not round-trip: {k} (want 2*3.0)"
+    assert round_trip_linehaul(_Geo(), 'd', []) == 0.0, "empty district must be 0"
+
     offenders = []
     for f in ("lib/algorithm.py", "lib/evaluate.py", "lib/baselines/base.py",
               "lib/baselines/carlsson.py", "real_case/experiment.py"):
         src = pathlib.Path(f).read_text()
-        # Only true assignments: `K_i = ...` at statement position. A keyword
-        # argument (`K_i=K_i,` inside a call) is not a definition of K_i.
         for m in re.finditer(r"^([ \t]*)K_i\s*=\s(?!=)(.+)$", src, re.M):
             expr = m.group(2)
             if expr.rstrip().endswith(","):      # keyword arg in a multi-line call
                 continue
-            if "2" not in expr.split("#")[0]:
+            code = expr.split("#")[0]
+            if "round_trip_linehaul" in code:    # the shared helper, verified above
+                continue
+            if "2" not in code:
                 offenders.append(f"{f}: {expr.strip()[:70]}")
     assert not offenders, "one-way K_i found:\n    " + "\n    ".join(offenders)
 

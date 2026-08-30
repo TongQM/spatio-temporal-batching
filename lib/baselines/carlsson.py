@@ -28,6 +28,8 @@ from lib.baselines.base import (
     _newton_T_star, _bhh_alpha,
 )
 from lib.constants import DEFAULT_FLEET_COST_RATE
+from lib.moments import district_moments
+from lib.fleet_sizing import optimal_fleet_from_moments
 
 
 # ---------------------------------------------------------------------------
@@ -482,10 +484,29 @@ def _simulate_carlsson_design(
         avg_route_km[d] / (VEHICLE_SPEED_KMH * max(T_dist[d], 1e-9))
         for d in range(len(T_dist))
     ))
-    raw_fleet_size = int(sum(
-        _effective_fleet_size(float(avg_route_km[d]), float(T_dist[d]))
-        for d in range(len(T_dist))
-    ))
+    # Effective fleet from the model's own rule (Proposition thm:fleet_lb), the
+    # same rule the joint methods use.  This previously called
+    # _effective_fleet_size positionally, which supplies none of the demand
+    # moments, so it fell through to the utilisation proxy ceil(tour/(speed*T))
+    # while the joint design was sized by the capacity and return-time chance
+    # constraints.  Two different fleet rules is not a difference between
+    # service designs, and with a non-zero fleet_cost_rate it lands straight in
+    # provider cost -- the four-city sweep prices fleet at 4.0 per vehicle.
+    _eps = float(getattr(geodata, 'chance_eps', 0.05))
+    _cap = float(getattr(geodata, 'vehicle_capacity', 12.0))
+    _mom = {m.root: m for m in district_moments(design, geodata, prob_dict)}
+    raw_fleet_size = 0
+    for d, root_id in enumerate(root_ids):
+        m = _mom.get(root_id)
+        if m is None:
+            continue
+        V_i, _T_i, _info = optimal_fleet_from_moments(
+            C_star=float(T_dist[d]), K_i=m.K_i, mass=m.mass,
+            sqrt_integral=m.alpha, Lambda=float(Lambda), beta=BETA,
+            speed=VEHICLE_SPEED_KMH, eps=_eps, Q=_cap,
+        )
+        raw_fleet_size += max(int(V_i), 1)
+    raw_fleet_size = int(raw_fleet_size)
 
     if total_passengers > 0:
         avg_wait_h = total_wait_h / total_passengers

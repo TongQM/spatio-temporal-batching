@@ -201,6 +201,10 @@ class JointNom(BaselineMethod):
         result = simulate_design(
             design, sim_geodata, sim_prob, sim_omega, J_function, Lambda, wr, wv,
             fleet_cost_rate=fleet_cost_rate,
+            # Same capacity and violation probability the design was solved
+            # under, so the fleet the evaluator sizes is the fleet the model
+            # asked for rather than a default.
+            chance_eps=self.chance_eps, vehicle_capacity=self.vehicle_capacity,
         )
         return EvaluationResult(name="Joint-Nom",
                                 **{k: v for k, v in result.__dict__.items() if k != 'name'})
@@ -254,6 +258,10 @@ class JointDRO(BaselineMethod):
         result = simulate_design(
             design, sim_geodata, sim_prob, sim_omega, J_function, Lambda, wr, wv,
             fleet_cost_rate=fleet_cost_rate,
+            # Same capacity and violation probability the design was solved
+            # under, so the fleet the evaluator sizes is the fleet the model
+            # asked for rather than a default.
+            chance_eps=self.chance_eps, vehicle_capacity=self.vehicle_capacity,
         )
         return EvaluationResult(name="Joint-DRO",
                                 **{k: v for k, v in result.__dict__.items() if k != 'name'})

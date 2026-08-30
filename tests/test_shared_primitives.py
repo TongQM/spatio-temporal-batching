@@ -70,12 +70,74 @@ def test_empty_and_single_point():
     assert abs(c[0] - 5.0) < 1e-12 and abs(t - 10.0) < 1e-12, (c, t)
 
 
+def test_one_fleet_rule_for_every_partition_evaluator():
+    """simulate_design and evaluate_design must size a fleet the same way.
+
+    They did not. evaluate_design supplied the demand moments and got the
+    model's rule (Proposition thm:fleet_lb); simulate_design called
+    _effective_fleet_size positionally, supplied nothing, and fell through to
+    the utilisation proxy ceil(tour/(speed*T)). The joint methods reach their
+    sweep numbers through simulate_design, so they were being sized by the proxy
+    while the same design evaluated by evaluate_design got the chance
+    constraints.
+
+    The proxy under-counted: on the 5x5 grid at Lambda=100 it gave the joint
+    design 3 vehicles where the chance constraints require 6, because short
+    intervals need vehicles that a utilisation ratio cannot see. At the sweep's
+    fleet_cost_rate of 4.0 that is 12 units of provider cost the joint design
+    was not being charged.
+    """
+    import inspect
+    from lib.baselines.base import simulate_design, evaluate_design
+    for f in (simulate_design, evaluate_design):
+        p = inspect.signature(f).parameters
+        for name in ("chance_eps", "vehicle_capacity", "speed_kmh"):
+            assert name in p, f"{f.__name__} is missing {name}"
+    import pathlib
+    src = pathlib.Path("lib/baselines/base.py").read_text()
+    sim = src[src.index("def simulate_design("):src.index("def evaluate_design(")]
+    assert "optimal_fleet_from_moments" in sim, (
+        "simulate_design must size its fleet by the model's rule, not a proxy")
+
+
+def test_carlsson_uses_the_shared_fleet_rule():
+    """Carlsson had no fleet decision, so its fleet is an evaluation choice.
+
+    It must therefore follow the common standard rather than a proxy of its own.
+    TemporalOnly is deliberately excluded: it optimises its fleet in an APT LP,
+    which is part of its method, not an evaluation artefact.
+    """
+    import pathlib
+    src = pathlib.Path("lib/baselines/carlsson.py").read_text()
+    assert "optimal_fleet_from_moments" in src, (
+        "carlsson must size its effective fleet by the shared rule")
+    assert "_effective_fleet_size(float(avg_route_km" not in src, (
+        "carlsson still calls the utilisation proxy")
+
+
+def test_one_linehaul_and_one_alpha():
+    """K_i and the BHH alpha must each have a single definition."""
+    import pathlib, re
+    from lib.moments import round_trip_linehaul, bhh_alpha
+    from lib.baselines.base import _bhh_alpha
+    assert _bhh_alpha is bhh_alpha, "base._bhh_alpha is a separate implementation"
+    sim = pathlib.Path("lib/baselines/base.py").read_text()
+    body = sim[sim.index("def simulate_design("):sim.index("def evaluate_design(")]
+    assert "K_dist[d] =" not in body, (
+        "simulate_design computes a K_dist again; its tour already includes the "
+        "depot legs, so the value is unused and can only disagree with "
+        "evaluate_design's")
+
+
 if __name__ == "__main__":
     print("shared evaluation primitives")
     check("one tour implementation", test_one_tour_implementation)
     check("no module redefines the tour", test_no_module_redefines_the_tour)
     check("cumulative vs total stay distinct", test_cumulative_is_the_ride_and_total_includes_the_return)
     check("empty and single point", test_empty_and_single_point)
+    check("one fleet rule for partition evaluators", test_one_fleet_rule_for_every_partition_evaluator)
+    check("carlsson uses the shared fleet rule", test_carlsson_uses_the_shared_fleet_rule)
+    check("one linehaul and one alpha", test_one_linehaul_and_one_alpha)
     print()
     if _fail:
         print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)

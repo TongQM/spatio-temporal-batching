@@ -14,6 +14,7 @@ from lib.constants import DEFAULT_FLEET_COST_RATE, TSP_TRAVEL_DISCOUNT
 from lib.crn import DemandScenarios, summarize
 from lib.fleet_sizing import lambda_bar, optimal_fleet_from_moments
 from lib.geometry import nn_tour, nn_tour_length
+from lib.moments import bhh_alpha, district_moments, round_trip_linehaul
 
 BETA = 0.7120          # BHH constant
 from lib.constants import VEHICLE_SPEED_KMH   # physical speed (km/h), NOT the wv cost weight
@@ -294,12 +295,9 @@ def _get_pos_road_aware(geodata, block_id: str) -> Tuple[float, float]:
     return _get_pos(geodata, block_id)
 
 
-def _bhh_alpha(geodata, block_ids: List[str], prob_dict: Dict[str, float]) -> float:
-    """BHH spatial term for a district: Σ_j sqrt(p_j * A_j)."""
-    return sum(
-        math.sqrt(prob_dict.get(b, 0.0)) * math.sqrt(float(geodata.get_area(b)))
-        for b in block_ids
-    )
+# Moved to lib/moments.py so the definition is decided once.  Kept as an alias
+# because carlsson.py and evaluate_design both import this name.
+_bhh_alpha = bhh_alpha
 
 
 def _centroid_block(geodata, block_ids: List[str]) -> str:
@@ -396,6 +394,12 @@ def simulate_design(
     # per district, and simulating those vehicles at the real speed produced an
     # 87-minute queue.
     speed_kmh: float = VEHICLE_SPEED_KMH,
+    # Chance-constraint parameters for the model's fleet rule.  Same defaults as
+    # evaluate_design, so the two evaluators size a fleet identically for the
+    # same design instead of one using the chance constraints and the other a
+    # utilisation proxy.
+    chance_eps: float = 0.05,
+    vehicle_capacity: float = 12.0,
 ) -> EvaluationResult:
     """
     Continuous-space Monte Carlo evaluation.
@@ -468,7 +472,13 @@ def simulate_design(
 
     # --- Per-district measures and sampling distributions ---
     p_dist = np.zeros(n_districts)
-    K_dist = np.zeros(n_districts)
+    # This evaluator computes no K_i.  Its tour is the NN route
+    # depot -> points -> depot, so the linehaul legs are already inside tour_km
+    # and charging a separate K_i would double-count them.  A round-trip K_dist
+    # used to be computed here from the grid cells and then never read, which
+    # also meant it silently disagreed with evaluate_design's block-based K_i.
+    # evaluate_design DOES need one, because its tour is the BHH closed form,
+    # which excludes the depot.
     F_dist = np.zeros(n_districts)
     T_dist = np.zeros(n_districts)
 
@@ -487,14 +497,6 @@ def simulate_design(
 
         if len(cell_idx) > 0 and total_mass > 1e-15:
             cell_prob = mass / total_mass
-            # K_i is the ROUND-TRIP depot-to-district distance (see the model:
-            # "K_i denotes the round-trip depot-to-district distance").  Using
-            # the one-way distance halves the linehaul term AND corrupts the
-            # objective, since K_i enters the cost the dispatch interval is
-            # chosen against, making waiting look cheap relative to driving.
-            K_dist[d] = 2.0 * float(np.linalg.norm(
-                grid_pos[cell_idx] - depot_pos, axis=1,
-            ).min())
         else:
             cell_prob = np.ones(max(len(cell_idx), 1)) / max(len(cell_idx), 1)
         district_cells.append((cell_idx, grid_pos[cell_idx], cell_prob))
@@ -620,11 +622,26 @@ def simulate_design(
     acc_in_district = float((avg_tour_km / (discount * T_dist)).sum())
     acc_odd         = float((F_dist / T_dist).sum())
     acc_fleet       = float((avg_tour_km / (speed_kmh * T_dist)).sum())
-    raw_fleet_size  = int(sum(
-        _effective_fleet_size(float(avg_tour_km[d]), float(T_dist[d]),
-                              speed_kmh=speed_kmh)
-        for d in range(n_districts)
-    ))
+    # Effective fleet from the model's rule (Proposition thm:fleet_lb), matching
+    # evaluate_design and carlsson.  This used to call _effective_fleet_size
+    # without the demand moments, so it fell through to the utilisation proxy
+    # ceil(tour/(speed*T)) -- and since the joint methods reach their numbers
+    # through THIS evaluator, they were being sized by the proxy while
+    # evaluate_design used the chance constraints on the same design.
+    _mom = {m.root: m for m in district_moments(design, geodata, prob_dict)}
+    raw_fleet_size = 0
+    for d in range(n_districts):
+        m = _mom.get(block_ids[roots[d]])
+        if m is None or T_dist[d] <= 0:
+            continue
+        V_i, _T_i, _info = optimal_fleet_from_moments(
+            C_star=float(T_dist[d]), K_i=m.K_i, mass=m.mass,
+            sqrt_integral=m.alpha, Lambda=float(Lambda), beta=beta,
+            speed=float(speed_kmh), eps=float(chance_eps),
+            Q=float(vehicle_capacity),
+        )
+        raw_fleet_size += max(int(V_i), 1)
+    raw_fleet_size = int(raw_fleet_size)
     acc_wait        = float((T_dist / 2.0 * p_dist).sum())
     # In-vehicle time is the half-tour PLUS the outbound depot leg, because a
     # user is aboard the vehicle for the linehaul as well.  K_dist is
@@ -768,7 +785,7 @@ def evaluate_design(
 
         # K_i: linehaul (km to closest block in district)
         # Round-trip, per the model's definition of K_i.  See simulate_design.
-        K_i = 2.0 * min(geodata.get_dist(depot_id, b) for b in assigned_blocks)
+        K_i = round_trip_linehaul(geodata, depot_id, assigned_blocks)
 
         # F_i: ODD cost
         if Omega_dict and J_function:
