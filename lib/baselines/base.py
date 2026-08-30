@@ -13,6 +13,7 @@ import numpy as np
 from lib.constants import DEFAULT_FLEET_COST_RATE, TSP_TRAVEL_DISCOUNT
 from lib.crn import DemandScenarios, summarize
 from lib.fleet_sizing import lambda_bar, optimal_fleet_from_moments
+from lib.geometry import nn_tour, nn_tour_length
 
 BETA = 0.7120          # BHH constant
 from lib.constants import VEHICLE_SPEED_KMH   # physical speed (km/h), NOT the wv cost weight
@@ -313,47 +314,16 @@ def _centroid_block(geodata, block_ids: List[str]) -> str:
 # Core shared evaluation
 # ---------------------------------------------------------------------------
 
-def _nn_tsp_route(
-    depot: np.ndarray,
-    points: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, float]:
-    """Nearest-neighbour TSP tour: depot → points → depot.
-
-    Returns
-    -------
-    order : permutation of point indices in visit order
-    cumulative_km : cumulative travel from depot to each visited point
-    total_km : depot → points → depot route length
-    """
-    n = len(points)
-    if n == 0:
-        return (
-            np.array([], dtype=int),
-            np.array([], dtype=float),
-            0.0,
-        )
-
-    used = np.zeros(n, dtype=bool)
-    order = np.empty(n, dtype=int)
-    cumulative = np.empty(n, dtype=float)
-    current = np.asarray(depot, dtype=float)
-    total = 0.0
-    for k in range(n):
-        dists = np.linalg.norm(points - current, axis=1)
-        dists[used] = np.inf
-        nearest = int(np.argmin(dists))
-        total += float(dists[nearest])
-        order[k] = nearest
-        cumulative[k] = total
-        current = points[nearest]
-        used[nearest] = True
-    total += float(np.linalg.norm(current - depot))
-    return order, cumulative, total
-
-
-def _nn_tsp_length(depot: np.ndarray, points: np.ndarray) -> float:
-    """Nearest-neighbour TSP tour length: depot → points → depot.  Returns km."""
-    return _nn_tsp_route(depot, points)[2]
+# The nearest-neighbour tour now lives in lib/geometry.py.  It was implemented
+# three times -- here twice and again in lib/sim_metrics.py -- and the copies
+# agreed exactly on 300 random instances, so they were duplication rather than
+# three deliberate conventions.  Tour length feeds provider cost, in-vehicle
+# time, the BHH calibration and the return-time constraint, so a change made to
+# one copy and not the others would move some services' numbers and not others,
+# and the comparison would quietly stop being like-for-like.  These names are
+# kept as aliases because callers and tests refer to them.
+_nn_tsp_route = nn_tour
+_nn_tsp_length = nn_tour_length
 
 
 def _effective_fleet_size(

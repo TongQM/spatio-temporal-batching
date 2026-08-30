@@ -39,6 +39,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from lib.crn import DemandScenarios, summarize, Estimate
+from lib.geometry import nn_tour
 
 
 @dataclass
@@ -83,32 +84,9 @@ class ProviderOutcome:
         return summarize([k / self.horizon_h for k in self.km_per_scenario])
 
 
-def _nn_tour(depot: np.ndarray, points: np.ndarray):
-    """depot -> points -> depot by nearest neighbour.
-
-    Returns (order, cumulative_km, total_km) where cumulative_km[k] is the
-    distance travelled from the depot to the k-th visited point, i.e. exactly
-    the distance that user rides.
-    """
-    n = len(points)
-    if n == 0:
-        return np.array([], dtype=int), np.array([], dtype=float), 0.0
-    used = np.zeros(n, dtype=bool)
-    order = np.empty(n, dtype=int)
-    cumulative = np.empty(n, dtype=float)
-    current = np.asarray(depot, dtype=float)
-    total = 0.0
-    for k in range(n):
-        d = np.linalg.norm(points - current, axis=1)
-        d[used] = np.inf
-        j = int(np.argmin(d))
-        total += float(d[j])
-        order[k] = j
-        cumulative[k] = total
-        current = points[j]
-        used[j] = True
-    total += float(np.linalg.norm(current - depot))
-    return order, cumulative, total
+# Shared with lib/baselines/base.py via lib/geometry.py; see the note there on
+# why three identical copies of this tour were a hazard rather than a redundancy.
+_nn_tour = nn_tour
 
 
 def simulate_batched(
