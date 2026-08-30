@@ -67,15 +67,52 @@ def test_spatial_distribution_follows_prob():
     assert np.max(np.abs(frac - want)) < 0.02, f"spatial mix {frac} vs {want}"
 
 
-def test_points_lie_within_block_radius():
+def test_points_lie_inside_their_own_block():
+    """A sampled user must land inside the block they were drawn from.
+
+    This used to assert containment in a disc of the block's AREA, which is not
+    the block: for a square block of side s that disc has radius s/sqrt(pi) =
+    0.564 s against a half-side of 0.5 s, so it spills past every edge. Users
+    leaked into neighbouring blocks and sometimes neighbouring districts, which
+    lengthened tours -- and lengthened them by different amounts for different
+    partitions, so it moved designs against each other rather than shifting
+    everything equally. On the 5x5 synthetic grid it inflated provider cost by
+    about 18%.
+
+    The blocks here are unit squares, so the correct containment test is the
+    square, not a disc around it.
+    """
     s = sample_demand_scenarios(_Geo(), PROB, Lambda=40.0, n_scenarios=100, seed=5)
-    r = math.sqrt(1.0 / math.pi)
+    half = 0.5   # unit-area square blocks
     cent = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=float)
+    worst = 0.0
     for pts, idx in zip(s.scenarios, s.block_of):
         if not len(pts):
             continue
-        d = np.linalg.norm(pts - cent[idx], axis=1)
-        assert d.max() <= r + 1e-9, f"point {d.max():.4f} km outside radius {r:.4f}"
+        d = np.abs(pts - cent[idx])
+        worst = max(worst, float(d.max()))
+    assert worst <= half + 1e-9, (
+        f"user placed {worst:.4f} km from its block centre, outside the "
+        f"{half:.4f} km half-side")
+
+
+def test_jitter_fills_the_block_rather_than_hugging_the_centre():
+    """Containment must not be bought by collapsing users onto the centroid.
+
+    A sampler that returned the centroid every time would pass the test above
+    and understate every tour.
+    """
+    s = sample_demand_scenarios(_Geo(), PROB, Lambda=200.0, n_scenarios=60, seed=6)
+    cent = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=float)
+    spread = []
+    for pts, idx in zip(s.scenarios, s.block_of):
+        if len(pts):
+            spread.extend(np.abs(pts - cent[idx]).ravel().tolist())
+    assert spread, "no points sampled"
+    mean_off = float(np.mean(spread))
+    # uniform on [-0.5, 0.5] has mean |offset| 0.25
+    assert 0.18 < mean_off < 0.32, (
+        f"mean offset {mean_off:.4f} is not consistent with filling the block")
 
 
 def test_times_within_horizon_and_sorted():
@@ -205,7 +242,8 @@ if __name__ == "__main__":
         ("different seed -> differs", test_different_seed_differs),
         ("counts match Poisson(Lambda*H)", test_counts_match_poisson_mean),
         ("spatial mix follows prob_dict", test_spatial_distribution_follows_prob),
-        ("points lie inside block radius", test_points_lie_within_block_radius),
+        ("points lie inside their own block", test_points_lie_inside_their_own_block),
+        ("jitter fills the block", test_jitter_fills_the_block_rather_than_hugging_the_centre),
         ("times in horizon and sorted", test_times_within_horizon_and_sorted),
         ("window subsets correctly", test_window_subsets_correctly),
         ("window count scales with width", test_window_count_scales_with_width),

@@ -160,6 +160,69 @@ class DemandScenarios:
         return np.array([len(s) for s in self.scenarios], dtype=int)
 
 
+
+def _block_point_pools(geodata, ids, seed: int, pool_size: int = 512):
+    """Points drawn uniformly inside each block, for jittering demand.
+
+    Users live somewhere inside their block, not at its centroid, so a sampled
+    demand has to be placed within the block's footprint.  The previous version
+    drew uniformly in a disc of the block's AREA centred on the centroid: for a
+    square block of side s that disc has radius s/sqrt(pi) = 0.564 s against a
+    half-side of 0.5 s, so it spills past every edge and can place a user in a
+    neighbouring district.  That inflates tour lengths, and it inflates them by
+    different amounts for different partitions, so it moves designs against each
+    other rather than shifting everything equally.
+
+    When the geodata carries real polygons (GeoData holds a GeoDataFrame in
+    EPSG:2163 metres, indexed by short GEOID) the points are rejection-sampled
+    inside the actual footprint.  Otherwise the fallback is an equal-area SQUARE
+    about the centroid, which is exact for the square cells of the synthetic
+    grids and never spills further than the block's own extent.
+
+    A pool is drawn once per block and sampled from thereafter, which keeps this
+    O(1) per demand point instead of a shapely containment test per point.  The
+    pool RNG is derived from the caller's seed, so common random numbers hold.
+    """
+    rng = np.random.default_rng((int(seed) ^ 0x9E3779B9) & 0xFFFFFFFF)
+    gdf = getattr(geodata, "gdf", None)
+    has_poly = gdf is not None and getattr(gdf, "columns", None) is not None \
+        and "geometry" in gdf.columns
+
+    pools = []
+    for b in ids:
+        centre = _pos_km(geodata, b)
+        area = max(float(geodata.get_area(b)), 1e-12)
+        drawn = None
+        if has_poly:
+            try:
+                from shapely.geometry import Point
+                geom = gdf.geometry[b]
+                minx, miny, maxx, maxy = geom.bounds
+                keep = []
+                # bounded attempts: a degenerate or sliver polygon must not spin
+                for _ in range(24):
+                    n = pool_size * 3
+                    xs = rng.uniform(minx, maxx, size=n)
+                    ys = rng.uniform(miny, maxy, size=n)
+                    for x, y in zip(xs, ys):
+                        if geom.contains(Point(x, y)):
+                            keep.append((x / 1000.0, y / 1000.0))
+                            if len(keep) >= pool_size:
+                                break
+                    if len(keep) >= pool_size:
+                        break
+                if len(keep) >= 8:
+                    drawn = np.asarray(keep, dtype=float)
+            except Exception:
+                drawn = None
+        if drawn is None:
+            # equal-area square about the centroid: exact for square cells
+            half = math.sqrt(area) / 2.0
+            drawn = centre + rng.uniform(-half, half, size=(pool_size, 2))
+        pools.append(drawn)
+    return pools
+
+
 def sample_demand_scenarios(
     geodata,
     prob_dict: Dict[str, float],
@@ -192,10 +255,11 @@ def sample_demand_scenarios(
         raise ValueError("prob_dict has no mass over the given blocks")
     p = p / total
 
-    # block centroids (m -> km) and equal-area radii
+    # Points inside each block's real footprint, or an equal-area square when
+    # no polygon is available.  See _block_point_pools for why the old
+    # equal-area DISC was wrong: it overflows the block by construction.
     cent = np.array([_pos_km(geodata, b) for b in ids], dtype=float)
-    radii = np.array([math.sqrt(max(float(geodata.get_area(b)), 1e-12) / math.pi)
-                      for b in ids], dtype=float)
+    pools = _block_point_pools(geodata, ids, seed)
 
     rng = np.random.default_rng(seed)
     mu = float(Lambda) * float(horizon_h)
@@ -211,10 +275,11 @@ def sample_demand_scenarios(
             times.append(np.empty(0))
             continue
         idx = rng.choice(len(ids), size=n, p=p)
-        # uniform inside a disc of the block's area
-        theta = rng.uniform(0.0, 2.0 * math.pi, size=n)
-        r = radii[idx] * np.sqrt(rng.uniform(0.0, 1.0, size=n))
-        pts = cent[idx] + np.column_stack([r * np.cos(theta), r * np.sin(theta)])
+        # uniform inside the block itself
+        pts = np.empty((n, 2), dtype=float)
+        for k, j in enumerate(idx):
+            pool = pools[j]
+            pts[k] = pool[rng.integers(len(pool))]
         # Arrival times: uniform over the horizon, which is the conditional
         # distribution of Poisson arrival times given the count.  Sorted so a
         # mode can scan windows in order.
