@@ -400,6 +400,15 @@ def simulate_design(
     # utilisation proxy.
     chance_eps: float = 0.05,
     vehicle_capacity: float = 12.0,
+    # Simulate vehicle availability instead of assuming a vehicle is always free
+    # at the window boundary.  Off by default so existing callers are unchanged;
+    # the sweep turns it on so every service is judged on the same standard.
+    queueing: bool = False,
+    horizon_h: float = 6.0,
+    # Fixed by the regime, not the method, so services compared at the same
+    # (Lambda, horizon) see identical demand draws without threading scenarios
+    # through each baseline's own custom_simulate signature.
+    crn_seed: int = 20260830,
 ) -> EvaluationResult:
     """
     Continuous-space Monte Carlo evaluation.
@@ -629,7 +638,7 @@ def simulate_design(
     # through THIS evaluator, they were being sized by the proxy while
     # evaluate_design used the chance constraints on the same design.
     _mom = {m.root: m for m in district_moments(design, geodata, prob_dict)}
-    raw_fleet_size = 0
+    fleet_by_district = [0] * n_districts
     for d in range(n_districts):
         m = _mom.get(block_ids[roots[d]])
         if m is None or T_dist[d] <= 0:
@@ -640,9 +649,52 @@ def simulate_design(
             speed=float(speed_kmh), eps=float(chance_eps),
             Q=float(vehicle_capacity),
         )
-        raw_fleet_size += max(int(V_i), 1)
-    raw_fleet_size = int(raw_fleet_size)
-    acc_wait        = float((T_dist / 2.0 * p_dist).sum())
+        fleet_by_district[d] = max(int(V_i), 1)
+    raw_fleet_size = int(sum(fleet_by_district))
+    # ------------------------------------------------------------------
+    # User time: simulated with vehicle availability, or the closed form.
+    #
+    # The closed form below is T_i/2, which is the wait a user faces when a
+    # vehicle is ALWAYS free at the window boundary.  This evaluator samples one
+    # cycle per scenario, so it has no time axis and cannot express a vehicle
+    # that has not returned -- T_i/2 is the only thing it can say, not a
+    # shortcut.  Every service therefore looked as though it dispatched on
+    # schedule for free, which flatters whichever design under-provisions most.
+    #
+    # With queueing=True the user side comes from lib.sim_metrics.simulate_batched,
+    # which runs consecutive windows over a horizon and holds a dispatch until one
+    # of the district's V_i vehicles is back.  The scenarios are drawn from a seed
+    # fixed by the REGIME (Lambda, horizon, count) and nothing method-specific, so
+    # every service compared at the same regime sees identical demand without the
+    # caller having to thread scenarios through each baseline's own signature.
+    # ------------------------------------------------------------------
+    queue_user = None
+    if queueing:
+        from lib.crn import sample_demand_scenarios
+        from lib.sim_metrics import simulate_batched
+        _scen = demand_scenarios if demand_scenarios is not None else \
+            sample_demand_scenarios(geodata, prob_dict, Lambda=float(Lambda),
+                                    horizon_h=float(horizon_h),
+                                    n_scenarios=int(n_scenarios),
+                                    seed=int(crn_seed))
+        _u, _p = simulate_batched(
+            _scen, depot_pos, block_district, [float(t) for t in T_dist],
+            float(speed_kmh), n_districts,
+            fleet_by_district=fleet_by_district,
+        )
+        if len(_u) > 0:
+            # Wait, ride and provider distance all come from THIS simulation.
+            # Taking only some of them from it and the rest from the block
+            # sampling above mixes two different demand draws: the ride would be
+            # measured on tours the queue never ran, and the provider rate on a
+            # horizon the users never saw.
+            queue_user = _u
+            acc_wait = float(np.mean(_u.wait_h)) * float(p_dist.sum())
+            acc_in_district = float(_p.rate_kmph().mean) / max(discount, 1e-12)
+        else:
+            acc_wait = float((T_dist / 2.0 * p_dist).sum())
+    else:
+        acc_wait        = float((T_dist / 2.0 * p_dist).sum())
     # In-vehicle time is the half-tour PLUS the outbound depot leg, because a
     # user is aboard the vehicle for the linehaul as well.  K_dist is
     # round-trip, so the outbound leg is K_dist/2.
@@ -651,7 +703,10 @@ def simulate_design(
     # Measured per user from the realised tours.  Falls back to the half-tour
     # approximation only when no tour was simulated (e.g. every district's tour
     # was supplied through tour_km_overrides).
-    if ride_km_all:
+    if queue_user is not None and len(queue_user) > 0:
+        # Same simulation as the wait and the provider rate above.
+        acc_invehicle = float(np.mean(queue_user.invehicle_h)) * float(p_dist.sum())
+    elif ride_km_all:
         _mean_ride_km = float(np.mean(ride_km_all))
         acc_invehicle = (_mean_ride_km / speed_kmh) * float(p_dist.sum())
     else:
