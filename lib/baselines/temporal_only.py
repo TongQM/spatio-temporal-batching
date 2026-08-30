@@ -582,6 +582,11 @@ class TemporalOnly(BaselineMethod):
         benders_iters: int = 2,
         n_eval_scenarios: int = 500,
         n_candidates: int = 0,
+        # Periods simulated per replication, so driver availability has somewhere
+        # to carry to.  Liu and Luo run N in {10, 20} decision epochs on their
+        # synthetic instances and seven on the partner's data; 12 sits between
+        # them and is a 3 h horizon at their 15-minute cutoff spacing.
+        eval_periods: int = 12,
         region_km: float = 10.0,
         region_low: float = 0.0,
     ):
@@ -593,6 +598,7 @@ class TemporalOnly(BaselineMethod):
         self.benders_iters = benders_iters
         self.n_eval_scenarios = n_eval_scenarios
         self.n_candidates = n_candidates
+        self.eval_periods = int(eval_periods)
         self.region_km = region_km
         self.region_low = region_low
 
@@ -1024,38 +1030,90 @@ class TemporalOnly(BaselineMethod):
         sum_travel_km = 0.0
         sum_customers = 0
 
-        for _ in range(n_scenarios):
-            active_pos, demands = _sample_discrete_demand(
-                candidate_probs, candidate_pos_km, Lambda_T, rng)
-            n_active = len(active_pos)
-            if n_active == 0:
-                continue
+        # ------------------------------------------------------------------
+        # Consecutive periods with driver availability carried across them.
+        #
+        # This is the mechanism of Liu and Luo (2023), not an addition to it:
+        # their state carries a driver-availability profile z^n induced by
+        # earlier dispatches, and omega^{n'}_m(K^m) counts drivers dispatched in
+        # period m that are still busy in period n'.  Their words: sending more
+        # drivers now, or sending them on longer routes, reduces future delivery
+        # capacity.
+        #
+        # The previous loop treated each scenario as an independent period, so
+        # all K drivers were free at every dispatch and wait was the closed form
+        # T/2.  It also DROPPED demand above K*capacity rather than carrying it,
+        # which removed the overload the carryover is supposed to express: an
+        # order that cannot be served now waits, it does not vanish.
+        # ------------------------------------------------------------------
+        n_periods = max(2, int(self.eval_periods))
+        n_reps = max(1, int(n_scenarios) // n_periods)
 
-            total_demand = int(demands.sum())
-            # Cap to feasible capacity
-            if total_demand > K * capacity:
-                order = np.argsort(-demands)
-                cum = np.cumsum(demands[order])
-                keep = int(np.searchsorted(cum, K * capacity, side="right")) + 1
-                keep = min(keep, n_active)
-                sel = order[:keep]
-                active_pos = active_pos[sel]
-                demands = demands[sel]
-                n_active = len(active_pos)
+        for _ in range(n_reps):
+            free_at = np.zeros(int(K), dtype=float)   # when each driver is next free
+            car_pos = np.empty((0, 2), dtype=float)   # orders waiting from earlier
+            car_dem = np.empty(0, dtype=int)
+            car_age = np.empty(0, dtype=float)        # periods already waited
+
+            for n_idx in range(n_periods):
+                t_disp = n_idx * T
+                new_pos, new_dem = _sample_discrete_demand(
+                    candidate_probs, candidate_pos_km, Lambda_T, rng)
+                # fresh orders arrived uniformly in the window that just closed
+                new_age = np.zeros(len(new_pos), dtype=float)
+
+                if len(car_pos):
+                    active_pos = np.vstack([car_pos, new_pos]) if len(new_pos) else car_pos
+                    demands = np.concatenate([car_dem, new_dem]) if len(new_dem) else car_dem
+                    ages = np.concatenate([car_age, new_age]) if len(new_age) else car_age
+                else:
+                    active_pos, demands, ages = new_pos, new_dem, new_age
+                if len(active_pos) == 0:
+                    continue
+
+                # only drivers already back can be dispatched now
+                K_avail = int(np.sum(free_at <= t_disp + 1e-12))
+                if K_avail == 0:
+                    car_pos, car_dem, car_age = active_pos, demands, ages + 1.0
+                    continue
+
+                # serve what the available drivers can hold; the rest waits
+                servable = K_avail * capacity
                 total_demand = int(demands.sum())
+                if total_demand > servable:
+                    order = np.argsort(-demands)
+                    cum = np.cumsum(demands[order])
+                    keep = int(np.searchsorted(cum, servable, side="right"))
+                    keep = max(1, min(keep, len(order)))
+                    sel, rest = order[:keep], order[keep:]
+                    car_pos, car_dem, car_age = active_pos[rest], demands[rest], ages[rest] + 1.0
+                    active_pos, demands, ages = active_pos[sel], demands[sel], ages[sel]
+                else:
+                    car_pos = np.empty((0, 2), dtype=float)
+                    car_dem = np.empty(0, dtype=int)
+                    car_age = np.empty(0, dtype=float)
+                total_demand = int(demands.sum())
+                if total_demand == 0:
+                    continue
 
-            K_eff = min(K, n_active)
+                K_eff = min(K_avail, len(active_pos))
+                routes, total_km, per_veh = _solve_vrp(
+                    depot_km, active_pos, K_eff, capacity, demands=demands)
 
-            routes, total_km, per_veh = _solve_vrp(
-                depot_km, active_pos, K_eff, capacity, demands=demands)
+                sum_arrival, n_served = _delivery_times_from_routes(
+                    depot_km, active_pos, routes, speed, demands=demands)
 
-            sum_arrival, n_served = _delivery_times_from_routes(
-                depot_km, active_pos, routes, speed, demands=demands)
+                # the drivers used are busy for the duration of their own route
+                busy = np.where(free_at <= t_disp + 1e-12)[0][:max(len(per_veh), 0)]
+                for slot, km in zip(busy, per_veh):
+                    free_at[slot] = t_disp + float(km) / max(speed, 1e-9)
 
-            sum_wait_h += total_demand * T / 2.0
-            sum_invehicle_h += sum_arrival
-            sum_travel_km += total_km
-            sum_customers += total_demand
+                # a fresh order waits T/2 in expectation; a carried one waits
+                # the periods it was held as well
+                sum_wait_h += float(np.sum(demands * (T / 2.0 + ages * T)))
+                sum_invehicle_h += sum_arrival
+                sum_travel_km += total_km
+                sum_customers += total_demand
 
         if sum_customers == 0:
             raw_fleet_size = int(meta.get("fleet_size", self._fleet_size))
