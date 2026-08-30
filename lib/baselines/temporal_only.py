@@ -1140,7 +1140,13 @@ class TemporalOnly(BaselineMethod):
         avg_walk = 0.0
         total_user_time = avg_wait + avg_invehicle + avg_walk
 
-        avg_travel_km = sum_travel_km / n_scenarios
+        # Divide by the number of dispatch periods ACTUALLY simulated, not by
+        # n_scenarios.  The loop now runs n_reps replications of n_periods
+        # consecutive periods, so the old divisor inflated the per-dispatch
+        # distance -- and therefore provider cost and fleet_size -- by
+        # n_periods/n_scenarios.
+        n_dispatches = max(1, n_reps * n_periods)
+        avg_travel_km = sum_travel_km / n_dispatches
         in_district_cost = avg_travel_km / (discount * T)
         linehaul_cost = 0.0
         odd_cost = 0.0
