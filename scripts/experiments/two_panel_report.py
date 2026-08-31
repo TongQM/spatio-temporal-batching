@@ -55,8 +55,19 @@ ONE_SIDED = ("Spatial-only", "Temporal-only")
 
 
 def _load_city(city_dir):
-    """(Lambda, wr) -> {method: row}, from one city's setting JSONs."""
-    cells = {}
+    """(Lambda, wr) -> {method: row}, from one city's setting JSONs.
+
+    Rows written before the sweep recorded ``capacity_infeasible`` are repaired
+    here rather than trusted.  In those runs the ONLY code path that returns a
+    row without a candidate grid is the capacity fallback -- the branch taken
+    when the screen rejected every combo, so the row is the least-overloaded
+    infeasible design and not a service.  If any row from a service recorded a
+    grid, that run had recording on, and a sibling row missing one came through
+    that fallback.  Left uncorrected this reads as an ordinary result: four of
+    Chicago's nine Joint-Nom cells were infeasible designs, one of them scored
+    as a win, and the launcher's ``tail -10`` had discarded the warnings.
+    """
+    by_service = {}
     for path in sorted(glob.glob(os.path.join(city_dir, "*", "setting_*.json"))):
         try:
             row = (json.load(open(path)) or {}).get("row") or {}
@@ -65,32 +76,63 @@ def _load_city(city_dir):
             continue
         if not row:
             continue
-        name = SHORT.get(row.get("baseline"), row.get("baseline"))
-        cells.setdefault((row["Lambda"], row["wr"]), {})[name] = row
+        by_service.setdefault(os.path.basename(os.path.dirname(path)), []).append(row)
+
+    cells = {}
+    for service, rows in by_service.items():
+        records_grids = any(r.get("selection_candidates") for r in rows)
+        for row in rows:
+            if "capacity_infeasible" not in row:
+                row["capacity_infeasible"] = bool(
+                    records_grids and not row.get("selection_candidates"))
+                if row["capacity_infeasible"]:
+                    print(f"  [legacy] {service} L={row['Lambda']:g} wr={row['wr']:g}: "
+                          f"no candidate grid in a run that records them -- this row "
+                          f"came from the capacity fallback and is INFEASIBLE",
+                          file=sys.stderr)
+            name = SHORT.get(row.get("baseline"), row.get("baseline"))
+            cells.setdefault((row["Lambda"], row["wr"]), {})[name] = row
     return cells
 
 
 def _aggregate_point(row, Lambda, wr):
-    """The design this cell already selected, and its aggregate cost."""
+    """The design this cell already selected, and its aggregate cost.
+
+    A row the capacity screen rejected outright is NOT a result: it is the
+    least-overloaded design in a grid where nothing fit in the vehicle. It is
+    returned marked rather than dropped, so the panel can say the cell has no
+    feasible design instead of quietly comparing the rest.
+    """
     prov, user = row["Provider cost"], row["User Total (h)"]
     return dict(provider=prov, user=user, fleet=row.get("Raw fleet"),
                 T=row.get("Dispatch interval (h)"),
-                cost=prov + wr * user * Lambda)
+                cost=prov + wr * user * Lambda,
+                infeasible=bool(row.get("capacity_infeasible", False)))
 
 
 def _per_rider_point(row, wr):
-    """Re-score this cell's candidate grid under the paper's own rule.
+    """Re-score this cell's feasible candidates under the paper's own rule.
 
-    Returns None when the row predates candidate recording -- an absent panel is
-    honest, a panel silently filled with the aggregate winner is not.
+    Only candidates that fit the vehicle are eligible, matching how the
+    aggregate winner was chosen. Rows written before candidates were recorded
+    return None and the panel reports them as unscored -- an absent panel is
+    honest, one silently filled with the aggregate winner is not.
     """
     cands = row.get("selection_candidates")
     if not cands:
         return None
-    best = min(cands, key=lambda c: c["provider_cost"] + wr * c["user_time_h"])
+    # Older rows have no per-candidate flag; treat those as feasible, since for
+    # them the list only ever held screened-in combos.
+    ok = [c for c in cands if c.get("capacity_feasible", True)]
+    if not ok:
+        return dict(provider=row["Provider cost"], user=row["User Total (h)"],
+                    fleet=row.get("Raw fleet"), T=row.get("Dispatch interval (h)"),
+                    cost=float("inf"), infeasible=True)
+    best = min(ok, key=lambda c: c["provider_cost"] + wr * c["user_time_h"])
     return dict(provider=best["provider_cost"], user=best["user_time_h"],
                 fleet=best.get("raw_fleet"), T=best.get("T_h"),
-                cost=best["provider_cost"] + wr * best["user_time_h"])
+                cost=best["provider_cost"] + wr * best["user_time_h"],
+                infeasible=bool(row.get("capacity_infeasible", False)))
 
 
 def _panel(cells, pick, title, note):
@@ -101,6 +143,7 @@ def _panel(cells, pick, title, note):
     wins = losses = ties = 0
     ratios = []
     missing = 0
+    infeasible_cells = 0
     for key in sorted(cells):
         Lambda, wr = key
         pts = {}
@@ -118,8 +161,24 @@ def _panel(cells, pick, title, note):
                   f"{', '.join(sorted(pts)) or 'nothing'})")
             missing += 1
             continue
-        best_joint = min(joints, key=lambda n: pts[n]["cost"])
-        best_other = min(one_sided, key=lambda n: pts[n]["cost"])
+        # An infeasible design cannot win a cell, and cannot lose one either --
+        # it was never a candidate service. Excluded from the verdict, printed
+        # marked so the cell does not look like it had one fewer method.
+        feas_j = [n for n in joints if not pts[n].get("infeasible")]
+        feas_o = [n for n in one_sided if not pts[n].get("infeasible")]
+        if not feas_j or not feas_o:
+            for name in sorted(pts, key=lambda n: pts[n]["cost"]):
+                p = pts[name]
+                tag = " INFEASIBLE" if p.get("infeasible") else ""
+                print(f"{Lambda:>5.0f}{wr:>5.0f}  {name:<14}{p['provider']:>9.2f}"
+                      f"{p['user']:>9.4f}{str(p['fleet']):>4}{p['T'] or 0:>7.3f}"
+                      f"{p['cost']:>11.1f}{tag}")
+            side = "joint" if not feas_j else "one-sided"
+            print(f"{'':>10}  -> NOT SCORED: no capacity-feasible {side} design\n")
+            infeasible_cells += 1
+            continue
+        best_joint = min(feas_j, key=lambda n: pts[n]["cost"])
+        best_other = min(feas_o, key=lambda n: pts[n]["cost"])
         if pts[best_joint]["cost"] < pts[best_other]["cost"]:
             verdict, sym = "joint", "WIN "
             wins += 1
@@ -132,7 +191,9 @@ def _panel(cells, pick, title, note):
         ratios.append(pts[best_joint]["provider"] / max(pts[best_other]["provider"], 1e-12))
         for name in sorted(pts, key=lambda n: pts[n]["cost"]):
             p = pts[name]
-            if name in (best_joint, best_other):
+            if pts[name].get("infeasible"):
+                star = " X"   # exceeds vehicle capacity; not a service
+            elif name in (best_joint, best_other):
                 star = " *"
             elif name not in JOINT and name not in ONE_SIDED:
                 star = " c"   # corner mode: shown for context, not in the verdict
@@ -144,7 +205,10 @@ def _panel(cells, pick, title, note):
         print(f"{'':>10}  -> {sym} best joint {best_joint} vs best one-sided {best_other}"
               f" ({verdict})\n")
     if missing:
-        print(f"  [{missing} cell(s) not scored on this panel]")
+        print(f"  [{missing} cell(s) had no candidate grid recorded]")
+    if infeasible_cells:
+        print(f"  [{infeasible_cells} cell(s) not scored: no capacity-feasible "
+              f"design on one side]")
     return wins, losses, ties, ratios
 
 

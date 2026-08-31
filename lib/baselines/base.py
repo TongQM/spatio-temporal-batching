@@ -128,6 +128,13 @@ class EvaluationResult:
     # in the output rather than a thing to rediscover.
     model_raw_fleet_size: Optional[int] = None
 
+    # True when no combo in the swept grid fits the vehicle capacity, so the
+    # reported row is the least-overloaded infeasible design rather than a
+    # service anyone could run.  Always set by the sweep wrappers, so a missing
+    # value means "not screened", never "feasible".
+    capacity_infeasible: Optional[bool] = None
+    capacity_max_load: Optional[float] = None
+
     def to_dict(self) -> dict:
         return {
             "name": self.name,

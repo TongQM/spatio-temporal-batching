@@ -280,6 +280,11 @@ def _result_row(
     cands = getattr(result, "selection_candidates", None)
     if cands:
         row["selection_candidates"] = cands
+    # Always written, never omitted: absence of a flag must not be readable as
+    # "feasible".
+    row["capacity_infeasible"] = bool(getattr(result, "capacity_infeasible", False))
+    if row["capacity_infeasible"]:
+        row["capacity_max_load"] = getattr(result, "capacity_max_load", None)
     for key, value in setting.items():
         if key == "setting_label":
             continue
@@ -1106,17 +1111,24 @@ class _PartitionKSweep:
                     **self.sim_kwargs,
                 )
             n_total += 1
+            combo_feasible = True
             if self.screen_capacity is not None:
                 chk = feasibility(d, geodata, prob_dict, Lambda,
                                   self.screen_capacity, self.screen_eps)
                 if chk.applicable and not chk.feasible:
                     n_screened += 1
+                    combo_feasible = False
                     if chk.max_load < fallback_load:
                         fallback_load = chk.max_load
                         fallback_result = r
-                    continue
 
             sel_cost = aggregate_selection_cost(r, Lambda, wr)
+            # Every combo is recorded, feasible or not.  Recording only the
+            # screened-in ones meant a cell where the screen rejected
+            # EVERYTHING produced an empty list, the row then carried no
+            # candidates at all, and a downstream panel that keys on their
+            # presence silently skipped the cell instead of reporting that the
+            # design does not fit in the vehicle.
             candidates.append({
                 "K": int(k),
                 "ctor": {kk: (float(vv) if isinstance(vv, (int, float)) else vv)
@@ -1128,7 +1140,10 @@ class _PartitionKSweep:
                 "T_h": float(r.avg_dispatch_interval),
                 "aggregate_cost": float(sel_cost),
                 "per_rider_cost": float(per_rider_selection_cost(r, wr)),
+                "capacity_feasible": bool(combo_feasible),
             })
+            if not combo_feasible:
+                continue
             if sel_cost < best_sel:
                 best_sel = sel_cost
                 best_result = r
@@ -1141,10 +1156,19 @@ class _PartitionKSweep:
             print(f"      [capacity] {self.base_cls.__name__}: NO feasible combo at "
                   f"Q={self.screen_capacity}, Lambda={Lambda:g}; reporting the least "
                   f"overloaded (max load {fallback_load:.1f}) -- this row is INFEASIBLE")
+            # The flag has to travel with the row.  It used to exist only as a
+            # line on stdout, and the launcher piped that through `tail -10`, so
+            # four of Chicago's nine Joint-Nom cells were capacity-infeasible
+            # designs reported as ordinary results -- one of them scored as a
+            # win.  A reader of the JSON had no way to know.
+            fallback_result.selection_candidates = candidates
+            fallback_result.capacity_infeasible = True
+            fallback_result.capacity_max_load = float(fallback_load)
             return fallback_result
         if best_result is None:
             raise RuntimeError("No partition sweep combo produced a result.")
         best_result.selection_candidates = candidates
+        best_result.capacity_infeasible = False
         return best_result
 
 

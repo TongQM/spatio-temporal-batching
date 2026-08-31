@@ -27,6 +27,12 @@ LAMBDAS="${LAMBDAS:-25 50 100}"
 # silently reuse numbers produced under different rules.
 OUT_ROOT="${OUT_ROOT:-results/baseline_clouds/cities_queueing}"
 
+# `| tail -10` used to stand where the grep below does.  It threw away every
+# capacity warning the sweep printed, so a cell where the screen rejected the
+# whole grid -- the row is then an INFEASIBLE design, not a service -- looked
+# exactly like a clean result in the log.  Keep the full output on disk and let
+# the warnings through.
+
 run_city() {
   local CITY="$1"
   local SHAPEFILE="$2"
@@ -51,7 +57,8 @@ run_city() {
     --services $ALL_SERVICES \
     --jobs 1 \
     --resume \
-    --out_dir "$OUT" 2>&1 | tail -10
+    --out_dir "$OUT" 2>&1 | tee "${OUT_ROOT}/${CITY}.full.log" | \
+      grep -E "capacity\]|ERROR|Traceback|Saved baseline|INFEASIBLE" || true
   echo ""
 }
 
