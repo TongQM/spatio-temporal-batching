@@ -133,6 +133,12 @@ def main():
     ap.add_argument('--horizon', type=float, default=4.0)
     ap.add_argument('--seed', type=int, default=20260824)
     ap.add_argument('--fleet', type=float, default=3.0)
+    ap.add_argument('--wr', type=float, default=1.0,
+                    help=('Rider-time weight the DESIGNS are solved at. It sets the '
+                          'dispatch interval through the Newton T*, so it is the knob '
+                          'that trades wait against provider distance. Every mode is '
+                          'still EVALUATED the same way, on the same demand draws, so '
+                          'the reported minutes and km/h are comparable across wr.'))
     args = ap.parse_args()
 
     geo = load_geodata()
@@ -162,7 +168,7 @@ def main():
         try:
             t0 = time.time()
             d = method.design(geo, prob, {}, lambda w: 0.0, K,
-                              Lambda=Lam, wr=1.0, wv=VEHICLE_KMH)
+                              Lambda=Lam, wr=args.wr, wv=VEHICLE_KMH)
             roots = list(d.district_roots)
             dmap = _district_map(geo, d.assignment, roots)
             intervals = [float(d.dispatch_intervals.get(r, 1.0)) for r in roots]
@@ -172,7 +178,7 @@ def main():
             # schedule regardless of whether a vehicle is free, which measures
             # an unlimited-fleet bound instead of the service the model sized.
             try:
-                evaluate_design(d, geo, prob, {}, lambda w: 0.0, Lam, 1.0, VEHICLE_KMH,
+                evaluate_design(d, geo, prob, {}, lambda w: 0.0, Lam, args.wr, VEHICLE_KMH,
                                 speed_kmh=VEHICLE_KMH)
                 fleets = [int(d.vehicles_by_district.get(r, 0)) for r in roots]
                 if not all(v > 0 for v in fleets):
@@ -204,7 +210,7 @@ def main():
         depot = _pos_km(geo, ids[0])
         try:
             od_design = FullyOD().design(geo, prob, {}, lambda w: 0.0, K,
-                                         Lambda=Lam, wr=1.0, wv=VEHICLE_KMH)
+                                         Lambda=Lam, wr=args.wr, wv=VEHICLE_KMH)
             if od_design.depot_id:
                 depot = _pos_km(geo, od_design.depot_id)
         except Exception:
@@ -274,8 +280,8 @@ def main():
 
     os.makedirs('results/hct_simulated', exist_ok=True)
     stamp = time.strftime('%Y%m%d_%H%M%S')
-    out = f'results/hct_simulated/hct_sim_lambda{Lam:g}_{stamp}.json'
-    json.dump(dict(arrival_rate=Lam, districts=K, scenarios=args.scenarios,
+    out = f'results/hct_simulated/hct_sim_lambda{Lam:g}_wr{args.wr:g}_{stamp}.json'
+    json.dump(dict(arrival_rate=Lam, districts=K, wr=args.wr, scenarios=args.scenarios,
                    horizon_h=args.horizon, seed=args.seed, rows=rows),
               open(out, 'w'), indent=2, default=str)
     print(f"\nsaved {out}\n")
@@ -284,6 +290,7 @@ def main():
     # walk is shown because it is the incumbent's second largest component and is
     # zero for every door-to-door mode; hiding it made the fixed route look far
     # better than it is.
+    print(f"\nwr = {args.wr:g}")
     print(f"{'mode':<38}{'user min':>16}{'walk':>8}{'wait':>8}{'ride':>8}"
           f"{'provider km/h':>18}")
     for r in sorted(ok, key=lambda x: x['user_min']):

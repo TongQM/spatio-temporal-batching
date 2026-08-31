@@ -272,6 +272,11 @@ def _result_row(
         "User cost": result.user_cost,
         "Total cost": result.total_cost,
     }
+    # Only the best-of-grid wrappers set this. Carrying it lets the same run be
+    # scored under the paper's per-rider objective as well as the aggregate one.
+    cands = getattr(result, "selection_candidates", None)
+    if cands:
+        row["selection_candidates"] = cands
     for key, value in setting.items():
         if key == "setting_label":
             continue
@@ -1030,7 +1035,8 @@ class _PartitionKSweep:
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict,
                         J_function, Lambda, wr, wv,
                         fleet_cost_rate=0.0, **kwargs):
-        from lib.baselines.base import simulate_design, aggregate_selection_cost
+        from lib.baselines.base import (simulate_design, aggregate_selection_cost,
+                                        per_rider_selection_cost)
 
         from lib.capacity import feasibility
 
@@ -1042,6 +1048,12 @@ class _PartitionKSweep:
         fallback_load = float("inf")
         n_screened = 0
         n_total = 0
+        # Every screened-in candidate, so the same grid can be re-scored under
+        # a different selection rule later without re-solving.  Selection here
+        # stays aggregate -- that is what a provider pays and it is the honest
+        # cross-method standard -- but the paper's own objective is per-rider,
+        # and a reader should be able to see both from one run.
+        candidates = []
         design_kw = dict(self._design_extra) if hasattr(self, "_design_extra") else {}
         for key in ("Lambda", "wr", "wv"):
             design_kw.pop(key, None)
@@ -1102,6 +1114,17 @@ class _PartitionKSweep:
                     continue
 
             sel_cost = aggregate_selection_cost(r, Lambda, wr)
+            candidates.append({
+                "K": int(k),
+                "ctor": {kk: (float(vv) if isinstance(vv, (int, float)) else vv)
+                         for kk, vv in ctor_extra.items()},
+                "provider_cost": float(r.provider_cost),
+                "user_time_h": float(r.total_user_time),
+                "raw_fleet": int(r.raw_fleet_size),
+                "T_h": float(r.avg_dispatch_interval),
+                "aggregate_cost": float(sel_cost),
+                "per_rider_cost": float(per_rider_selection_cost(r, wr)),
+            })
             if sel_cost < best_sel:
                 best_sel = sel_cost
                 best_result = r
@@ -1117,6 +1140,7 @@ class _PartitionKSweep:
             return fallback_result
         if best_result is None:
             raise RuntimeError("No partition sweep combo produced a result.")
+        best_result.selection_candidates = candidates
         return best_result
 
 

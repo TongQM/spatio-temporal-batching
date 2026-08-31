@@ -114,6 +114,14 @@ class EvaluationResult:
     in_district_cost_se: Optional[float] = None
     n_scenarios: Optional[int] = None
 
+    # --- The grid the selector chose from (sweep wrappers only) ------------
+    # One entry per screened-in candidate, enough to re-score the same grid
+    # under a DIFFERENT selection rule without re-solving anything.  The paper
+    # optimises a per-rider objective while the cross-method comparison scores
+    # what a provider pays; keeping the grid means both panels come from one
+    # run instead of the reader having to take one rule on trust.
+    selection_candidates: Optional[List[Dict[str, Any]]] = None
+
     def to_dict(self) -> dict:
         return {
             "name": self.name,
@@ -155,6 +163,24 @@ def aggregate_selection_cost(result: "EvaluationResult", Lambda: float, wr: floa
     multiplying provider cost by wv) lands everywhere at once.
     """
     return result.provider_cost + wr * result.total_user_time * Lambda
+
+
+def per_rider_selection_cost(result: "EvaluationResult", wr: float) -> float:
+    """The paper's own objective: provider cost plus ONE rider's time cost.
+
+    equ:detailobjective weights user cost per rider -- ``w_r C_i`` is the worst
+    wait a single user faces -- and Section 2 defends that as fairness, not as a
+    normalisation to be undone.  Lambda therefore does not appear here.
+
+    This is NOT interchangeable with aggregate_selection_cost.  As Lambda grows,
+    the aggregate rule weights user time by a further factor of the district's
+    arrival rate, so the two rules want very different intervals: on Pittsburgh
+    at Lambda=100, wr=10 the aggregate rule picks T=0.200 h where the per-rider
+    rule is content with T=0.336 h.  A method whose interval comes from the
+    per-rider objective is at a disadvantage when scored by the aggregate rule,
+    and reporting only one of the two hides that.  Report both.
+    """
+    return result.provider_cost + wr * result.total_user_time
 
 
 # ---------------------------------------------------------------------------
