@@ -5,8 +5,12 @@
 
 set -euo pipefail
 
-source /opt/homebrew/Caskroom/miniconda/base/etc/profile.d/conda.sh
+source "$(conda info --base 2>/dev/null || echo "$HOME/miniconda3")/etc/profile.d/conda.sh"
+# conda's gdal activate hook reads an unset GDAL_DATA, which `set -u`
+# turns into an immediate exit before a single city runs.
+set +u
 conda activate optimization
+set -u
 
 FAST_SERVICES="joint_nom joint_dro sp_lit od vcc"
 
