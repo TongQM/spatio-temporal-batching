@@ -540,6 +540,20 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.set_defaults(queueing=True)
     parser.add_argument(
+        "--joint_t_multipliers", type=float, nargs="+",
+        default=[0.5, 0.75, 1.0, 1.5, 2.0],
+        help=(
+            "Intervals offered to Joint-Nom / Joint-DRO around each design's own "
+            "T*, as multipliers of it. Spatial-only and Temporal-only take their "
+            "interval as exogenous and already sweep a T grid, so after screening "
+            "they searched about 17 designs per regime cell while Joint searched "
+            "about 3. The winner is picked by aggregate cost -- the rule those "
+            "grids are searched under, and not the rule T* optimises -- so the "
+            "comparison was partly best-of-17 against best-of-3. Pass '1.0' alone "
+            "to restore one interval per K."
+        ),
+    )
+    parser.add_argument(
         "--horizon_h",
         type=float,
         default=6.0,
@@ -982,7 +996,7 @@ class _PartitionKSweep:
 
     def __init__(self, base_cls, k_grid, ctor_grid=None,
                  regime_insensitive=False, screen_capacity=None, screen_eps=0.05,
-                 sim_kwargs=None,
+                 sim_kwargs=None, t_multipliers=None,
                  **base_kwargs):
         """Sweep partition method over K and (optionally) a constructor-arg grid.
 
@@ -1020,6 +1034,18 @@ class _PartitionKSweep:
         # baseline that brings its own custom_simulate (Temporal-only), which
         # models vehicle availability its own way.
         self.sim_kwargs = dict(sim_kwargs or {})
+        # Intervals to offer around the one the method computes, as multipliers
+        # of its own T*.  A method whose T is EXOGENOUS (Spatial-only's T_fixed,
+        # Temporal-only's) already gets a grid through ctor_grid and searched
+        # ~17 designs a cell after screening; a method that computes T* offered
+        # one interval per K searched ~3.  The winner is then chosen by
+        # aggregate cost -- the rule the exogenous method's grid is searched
+        # under, and NOT the rule T* optimises -- so the comparison was partly
+        # best-of-17 against best-of-3.  Offering neighbouring intervals evens
+        # the search budget.  T* is unchanged and is still what the method
+        # proposes; this only stops the aggregate panel from being a statement
+        # about grid sizes.  None keeps one interval per K.
+        self.t_multipliers = list(t_multipliers) if t_multipliers else None
         self._warned_sim_kwargs = False
         self.base_kwargs = base_kwargs
 
@@ -1040,6 +1066,26 @@ class _PartitionKSweep:
         self._design_extra = kwargs
         return None
 
+    @staticmethod
+    def _scaled(design, mult):
+        """The same design with every dispatch interval scaled by ``mult``.
+
+        The partition, depot and roots are untouched; only the headway moves.
+        A shallow copy is enough because dispatch_intervals is replaced with a
+        fresh dict rather than mutated -- mutating it would rewrite the design
+        the memo hands out and every later multiplier would compound.
+        """
+        import copy
+        if mult == 1.0:
+            return design
+        d = copy.copy(design)
+        d.dispatch_intervals = {k: float(v) * float(mult)
+                                for k, v in (design.dispatch_intervals or {}).items()}
+        # vehicles_by_district was sized for the ORIGINAL headway; leaving it
+        # would hand the evaluator a stale fleet for a different interval.
+        d.vehicles_by_district = {}
+        return d
+
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict,
                         J_function, Lambda, wr, wv,
                         fleet_cost_rate=0.0, **kwargs):
@@ -1056,9 +1102,9 @@ class _PartitionKSweep:
         fallback_load = float("inf")
         n_screened = 0
         n_total = 0
-        # Every screened-in candidate, so the same grid can be re-scored under
-        # a different selection rule later without re-solving.  Selection here
-        # stays aggregate -- that is what a provider pays and it is the honest
+        # Every candidate, so the same grid can be re-scored under a different
+        # selection rule later without re-solving.  Selection here stays
+        # aggregate -- that is what a provider pays and it is the honest
         # cross-method standard -- but the paper's own objective is per-rider,
         # and a reader should be able to see both from one run.
         candidates = []
@@ -1066,95 +1112,108 @@ class _PartitionKSweep:
         for key in ("Lambda", "wr", "wv"):
             design_kw.pop(key, None)
 
-        for k in self.k_grid:
-          for ctor_extra in self._iter_ctor_combos():
-            method = self.base_cls(**{**self.base_kwargs, **ctor_extra})
-            memo_key = None
-            if self.regime_insensitive:
-                memo_key = (
-                    self.base_cls.__name__, k,
-                    tuple(sorted(ctor_extra.items())),
-                    tuple(sorted(design_kw.items())),
-                )
-            if memo_key is not None and memo_key in _REGIME_INSENSITIVE_DESIGN_MEMO:
-                d = _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key]
-            else:
-                d = method.design(geodata, prob_dict, Omega_dict, J_function, k,
-                                  Lambda=Lambda, wr=wr, wv=wv, **design_kw)
-                if memo_key is not None:
-                    _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key] = d
-            if hasattr(method, "custom_simulate"):
-                # A baseline's own custom_simulate takes the shared evaluator
-                # settings only if it declares **kwargs to pass them down.
-                # Temporal-only does not: it models driver availability its own
-                # way (Liu and Luo's carryover), so `queueing` has no meaning
-                # there.  Say so rather than dropping the settings quietly.
-                import inspect as _inspect
-                _accepts = any(
-                    q.kind is q.VAR_KEYWORD
-                    for q in _inspect.signature(method.custom_simulate).parameters.values()
-                )
-                if self.sim_kwargs and not _accepts and not self._warned_sim_kwargs:
-                    self._warned_sim_kwargs = True
-                    print(f"      [eval] {self.base_cls.__name__}.custom_simulate does not "
-                          f"take the shared evaluator settings "
-                          f"({', '.join(sorted(self.sim_kwargs))}); it simulates on its own terms")
-                r = method.custom_simulate(
-                    d, geodata, prob_dict, Omega_dict, J_function,
-                    Lambda, wr, wv, fleet_cost_rate,
-                    **(self.sim_kwargs if _accepts else {}),
-                )
-            else:
-                r = simulate_design(
-                    d, geodata, prob_dict, Omega_dict, J_function,
-                    Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate,
-                    **self.sim_kwargs,
-                )
-            n_total += 1
-            combo_feasible = True
-            if self.screen_capacity is not None:
-                # Screen on the geodata the design was SOLVED on.  The joint
-                # baselines refine a synthetic grid first, so their assignment
-                # is in the refined space; screening it against the original
-                # 25-block geodata indexed a 100x100 matrix with the wrong ids
-                # and silently scored different districts.
-                _meta = getattr(d, "service_metadata", None) or {}
-                _sg = _meta.get("refined_geodata", geodata)
-                _sp = _meta.get("refined_prob_dict", prob_dict)
-                chk = feasibility(d, _sg, _sp, Lambda,
-                                  self.screen_capacity, self.screen_eps)
-                if chk.applicable and not chk.feasible:
-                    n_screened += 1
-                    combo_feasible = False
-                    if chk.max_load < fallback_load:
-                        fallback_load = chk.max_load
-                        fallback_result = r
+        mults = self.t_multipliers or [1.0]
 
-            sel_cost = aggregate_selection_cost(r, Lambda, wr)
-            # Every combo is recorded, feasible or not.  Recording only the
-            # screened-in ones meant a cell where the screen rejected
-            # EVERYTHING produced an empty list, the row then carried no
-            # candidates at all, and a downstream panel that keys on their
-            # presence silently skipped the cell instead of reporting that the
-            # design does not fit in the vehicle.
-            candidates.append({
-                "K": int(k),
-                "ctor": {kk: (float(vv) if isinstance(vv, (int, float)) else vv)
-                         for kk, vv in ctor_extra.items()},
-                "provider_cost": float(r.provider_cost),
-                "user_time_h": float(r.total_user_time),
-                "raw_fleet": int(r.raw_fleet_size),
-                "model_fleet": getattr(r, "model_raw_fleet_size", None),
-                "T_h": float(r.avg_dispatch_interval),
-                "aggregate_cost": float(sel_cost),
-                "per_rider_cost": float(per_rider_selection_cost(r, wr)),
-                "capacity_feasible": bool(combo_feasible),
-            })
-            if not combo_feasible:
-                continue
-            if sel_cost < best_sel:
-                best_sel = sel_cost
-                best_result = r
+        for k in self.k_grid:
+            for ctor_extra in self._iter_ctor_combos():
+                method = self.base_cls(**{**self.base_kwargs, **ctor_extra})
+                memo_key = None
+                if self.regime_insensitive:
+                    memo_key = (
+                        self.base_cls.__name__, k,
+                        tuple(sorted(ctor_extra.items())),
+                        tuple(sorted(design_kw.items())),
+                    )
+                if memo_key is not None and memo_key in _REGIME_INSENSITIVE_DESIGN_MEMO:
+                    d_base = _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key]
+                else:
+                    d_base = method.design(geodata, prob_dict, Omega_dict, J_function, k,
+                                           Lambda=Lambda, wr=wr, wv=wv, **design_kw)
+                    if memo_key is not None:
+                        _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key] = d_base
+
+                # One solve per (K, ctor); the multipliers only re-evaluate it
+                # at neighbouring headways, so this costs simulation and not
+                # optimisation.
+                for mult in mults:
+                    d = self._scaled(d_base, mult)
+                    if hasattr(method, "custom_simulate"):
+                        # A baseline's own custom_simulate takes the shared
+                        # evaluator settings only if it declares **kwargs to
+                        # pass them down.  Temporal-only does not: it models
+                        # driver availability its own way (Liu and Luo's
+                        # carryover), so `queueing` has no meaning there.  Say
+                        # so rather than dropping the settings quietly.
+                        import inspect as _inspect
+                        _accepts = any(
+                            q.kind is q.VAR_KEYWORD
+                            for q in _inspect.signature(
+                                method.custom_simulate).parameters.values()
+                        )
+                        if self.sim_kwargs and not _accepts and not self._warned_sim_kwargs:
+                            self._warned_sim_kwargs = True
+                            print(f"      [eval] {self.base_cls.__name__}.custom_simulate "
+                                  f"does not take the shared evaluator settings "
+                                  f"({', '.join(sorted(self.sim_kwargs))}); it simulates "
+                                  f"on its own terms")
+                        r = method.custom_simulate(
+                            d, geodata, prob_dict, Omega_dict, J_function,
+                            Lambda, wr, wv, fleet_cost_rate,
+                            **(self.sim_kwargs if _accepts else {}),
+                        )
+                    else:
+                        r = simulate_design(
+                            d, geodata, prob_dict, Omega_dict, J_function,
+                            Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate,
+                            **self.sim_kwargs,
+                        )
+                    n_total += 1
+                    combo_feasible = True
+                    if self.screen_capacity is not None:
+                        # Screen on the geodata the design was SOLVED on.  The
+                        # joint baselines refine a synthetic grid first, so
+                        # their assignment is in the refined space; screening it
+                        # against the original 25-block geodata indexed a
+                        # 100x100 matrix with the wrong ids and silently scored
+                        # different districts.
+                        _meta = getattr(d, "service_metadata", None) or {}
+                        _sg = _meta.get("refined_geodata", geodata)
+                        _sp = _meta.get("refined_prob_dict", prob_dict)
+                        chk = feasibility(d, _sg, _sp, Lambda,
+                                          self.screen_capacity, self.screen_eps)
+                        if chk.applicable and not chk.feasible:
+                            n_screened += 1
+                            combo_feasible = False
+                            if chk.max_load < fallback_load:
+                                fallback_load = chk.max_load
+                                fallback_result = r
+
+                    sel_cost = aggregate_selection_cost(r, Lambda, wr)
+                    # Every combo is recorded, feasible or not.  Recording only
+                    # the screened-in ones meant a cell where the screen
+                    # rejected EVERYTHING produced an empty list, the row then
+                    # carried no candidates at all, and a downstream panel that
+                    # keys on their presence silently skipped the cell instead
+                    # of reporting that the design does not fit in the vehicle.
+                    candidates.append({
+                        "K": int(k),
+                        "ctor": {kk: (float(vv) if isinstance(vv, (int, float)) else vv)
+                                 for kk, vv in ctor_extra.items()},
+                        "t_multiplier": float(mult),
+                        "provider_cost": float(r.provider_cost),
+                        "user_time_h": float(r.total_user_time),
+                        "raw_fleet": int(r.raw_fleet_size),
+                        "model_fleet": getattr(r, "model_raw_fleet_size", None),
+                        "T_h": float(r.avg_dispatch_interval),
+                        "aggregate_cost": float(sel_cost),
+                        "per_rider_cost": float(per_rider_selection_cost(r, wr)),
+                        "capacity_feasible": bool(combo_feasible),
+                    })
+                    if not combo_feasible:
+                        continue
+                    if sel_cost < best_sel:
+                        best_sel = sel_cost
+                        best_result = r
 
         # Never drop coverage silently: say what the screen removed.
         if n_screened:
@@ -1411,6 +1470,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 vehicle_capacity=args.vehicle_capacity,
                 chance_eps=args.capacity_eps,
                 sim_kwargs=_shared_sim_kwargs(args),
+                t_multipliers=list(args.joint_t_multipliers),
             ),
         },
         "joint_dro": {
@@ -1428,6 +1488,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 vehicle_capacity=args.vehicle_capacity,
                 chance_eps=args.capacity_eps,
                 sim_kwargs=_shared_sim_kwargs(args),
+                t_multipliers=list(args.joint_t_multipliers),
             ),
         },
         "vcc": {
@@ -1632,6 +1693,7 @@ def main() -> None:
         # Without these the numbers cannot be told apart from a run where
         # riders were never held up by a busy vehicle.
         "queueing": bool(args.queueing),
+        "joint_t_multipliers": list(args.joint_t_multipliers),
         "horizon_h": float(args.horizon_h),
         "crn_seed": int(args.crn_seed),
         "vehicle_capacity": float(args.vehicle_capacity),
