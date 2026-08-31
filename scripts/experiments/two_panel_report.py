@@ -68,7 +68,13 @@ def _load_city(city_dir):
     as a win, and the launcher's ``tail -10`` had discarded the warnings.
     """
     by_service = {}
-    for path in sorted(glob.glob(os.path.join(city_dir, "*", "setting_*.json"))):
+    # Recursive: the partition sweep writes <city>/<service>/setting_NN.json,
+    # while the corner-mode runs are launched one process per (city, service)
+    # and write <city>/_corner_<svc>/<service>/setting_NN.json so their
+    # experiment.json and aggregate files cannot collide. Both layouts end in
+    # <service>/setting_NN.json, which is what the grouping below needs.
+    for path in sorted(glob.glob(os.path.join(city_dir, "**", "setting_*.json"),
+                                 recursive=True)):
         try:
             row = (json.load(open(path)) or {}).get("row") or {}
         except (json.JSONDecodeError, OSError) as exc:
