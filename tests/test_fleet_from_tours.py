@@ -130,6 +130,41 @@ def test_the_queue_actually_clears_end_to_end():
         f"(fleet {fleet})")
 
 
+def test_user_time_is_monotone_in_the_headway():
+    """A longer headway cannot make users better off, once the fleet is honest.
+
+    Both components of user time rise with T: the wait is bounded by T, and a
+    longer window collects a bigger batch, so the ride is longer too.  Total user
+    time must therefore increase with T.  Under the BHH-sized fleet it did not --
+    at Lambda=100 the evaluator reported 0.232 h at T=0.2, 0.681 h at T=0.3 and
+    0.473 h at T=0.5, because the fleet each design happened to draw let a queue
+    build in some rows and not others.  The non-monotonicity was the artefact,
+    not the service.
+    """
+    from baseline_comparison import make_toy_geodata
+    from lib.baselines.base import simulate_design
+    from lib.baselines.carlsson import CarlssonPartition
+
+    geo = make_toy_geodata(5)
+    blocks = geo.short_geoid_list
+    prob = {b: 1.0 / len(blocks) for b in blocks}
+    J = lambda *a, **k: 0.0
+    LAM = 100.0
+
+    seen = []
+    for T in (0.2, 0.3, 0.5):
+        d = CarlssonPartition(T_fixed=T).design(geo, prob, {}, J, 3,
+                                                Lambda=LAM, wr=1.0, wv=1.0)
+        r = simulate_design(d, geo, prob, {}, J, LAM, 1.0, 1.0,
+                            fleet_cost_rate=4.0, queueing=True)
+        seen.append((T, r.total_user_time))
+    for (t0, u0), (t1, u1) in zip(seen, seen[1:]):
+        assert u1 > u0, (
+            f"user time fell from {u0:.4f} h at T={t0} to {u1:.4f} h at T={t1}; "
+            f"a longer headway cannot help users, so this is a queue artefact "
+            f"({seen})")
+
+
 def test_evaluation_layer_does_not_size_from_bhh():
     """Guard the layering rule itself, not just today's numbers."""
     import pathlib
@@ -155,6 +190,7 @@ if __name__ == "__main__":
     check("non-finite tours are dropped", test_nonfinite_tours_are_dropped)
     check("bad headway raises", test_bad_headway_raises)
     check("the queue actually clears end to end", test_the_queue_actually_clears_end_to_end)
+    check("user time is monotone in the headway", test_user_time_is_monotone_in_the_headway)
     check("evaluation layer does not size from BHH", test_evaluation_layer_does_not_size_from_bhh)
     print()
     if _fail:
