@@ -23,7 +23,9 @@ from real_case.inputs import (load_geodata, set_geodata_speeds,
                               load_baseline_assignment)
 from lib.crn import sample_demand_scenarios
 from lib.sim_metrics import (simulate_batched, simulate_on_demand,
-                             simulate_fixed_route, UserOutcome, ProviderOutcome)
+                             simulate_fixed_route, district_tour_hours,
+                             UserOutcome, ProviderOutcome)
+from lib.fleet_sizing import fleet_from_tour_sample
 from lib.baselines.base import evaluate_design
 from lib.baselines.base import _get_pos
 
@@ -173,24 +175,42 @@ def main():
             dmap = _district_map(geo, d.assignment, roots)
             intervals = [float(d.dispatch_intervals.get(r, 1.0)) for r in roots]
             depot = _pos_km(geo, d.depot_id or roots[0])
-            # evaluate_design runs the model's own binary search and records
-            # V_i per district.  Without it the simulation dispatches on
-            # schedule regardless of whether a vehicle is free, which measures
-            # an unlimited-fleet bound instead of the service the model sized.
+            # Fleet sized from the tours this simulation will actually run, by
+            # the same return-time constraint the model states: smallest V with
+            # the vehicle back within C*V on 1-eps of dispatches.
+            #
+            # This used to call evaluate_design and read back its V_i, which
+            # applies the constraint through the BHH closed form.  BHH is a
+            # design-layer approximation and it is biased low at the batch sizes
+            # here, so the fleet it certified did not clear the queue it was
+            # given: at wr=10 it returned one vehicle per district against a
+            # 0.5 h headway and the simulated wait came out at 55 minutes.  That
+            # made the wr=10 design look worse than the wr=3 design on BOTH
+            # axes, which is not a property of the designs.
+            #
+            # model_fleets keeps what the closed form asked for, so the two can
+            # be reported against each other rather than one silently replacing
+            # the other.
+            model_fleets = None
             try:
                 evaluate_design(d, geo, prob, {}, lambda w: 0.0, Lam, args.wr, VEHICLE_KMH,
                                 speed_kmh=VEHICLE_KMH)
-                fleets = [int(d.vehicles_by_district.get(r, 0)) for r in roots]
-                if not all(v > 0 for v in fleets):
-                    fleets = None
+                model_fleets = [int(d.vehicles_by_district.get(r, 0)) for r in roots]
+                if not all(v > 0 for v in model_fleets):
+                    model_fleets = None
             except Exception as fe:
-                print(f"[warn] {label}: fleet sizing unavailable ({type(fe).__name__}: {fe}); "
-                      f"falling back to unlimited fleet")
-                fleets = None
+                print(f"[warn] {label}: the model's fleet rule is unavailable "
+                      f"({type(fe).__name__}: {fe})")
+            tours = district_tour_hours(scen, depot, dmap, intervals,
+                                        VEHICLE_KMH, len(roots))
+            fleets = [fleet_from_tour_sample(tours[k], intervals[k],
+                                             eps=float(geo.chance_eps))[0]
+                      for k in range(len(roots))]
             u, p = simulate_batched(scen, depot, dmap, intervals, VEHICLE_KMH,
                                     len(roots), fleet_by_district=fleets)
             su = u.summary(); pr = p.rate_kmph()
             rows.append(dict(mode=label, n_users=len(u), fleet=fleets,
+                             model_fleet=model_fleets,
                              wait_min=su['wait_h'].mean*60, wait_se=su['wait_h'].se*60,
                              invehicle_min=su['invehicle_h'].mean*60,
                              invehicle_se=su['invehicle_h'].se*60,
