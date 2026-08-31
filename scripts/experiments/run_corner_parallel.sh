@@ -42,6 +42,13 @@ OUT_ROOT="${OUT_ROOT:-results/baseline_clouds/cities_v3}"
 VCC_FLEET="${VCC_FLEET:-10 30}"
 VCC_WALK="${VCC_WALK:-0.1 0.5}"
 
+# One BLAS thread per process for the same reason gurobi.env pins Threads 1:
+# the parallelism here is across processes, and letting each grab the machine
+# turns twelve cooperating runs into twelve competing ones.
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+
 mkdir -p "$OUT_ROOT"
 echo "services:      $SERVICES_LIST"
 echo "regime grid:   Lambda in {$LAMBDAS} x wr in {$WRS}"
