@@ -135,6 +135,15 @@ def main():
     ap.add_argument('--horizon', type=float, default=4.0)
     ap.add_argument('--seed', type=int, default=20260824)
     ap.add_argument('--fleet', type=float, default=3.0)
+    ap.add_argument('--fleet_cost_rate', type=float, default=4.0,
+                    help=('Provider cost charged per vehicle, added to travel '
+                          'km/h. Reporting travel alone made a design that '
+                          'buys its user time with vehicles look free: '
+                          'Spatial-only reaches 35.9 min on HCT with EIGHT '
+                          'vehicles against Joint-Nom\'s three, and on travel '
+                          'alone that reads as a better service. The four-city '
+                          'sweep prices fleet at 4.0; this matches it. Pass 0 '
+                          'to report travel only.'))
     ap.add_argument('--wr', type=float, default=1.0,
                     help=('Rider-time weight the DESIGNS are solved at. It sets the '
                           'dispatch interval through the Newton T*, so it is the knob '
@@ -210,6 +219,7 @@ def main():
                                     len(roots), fleet_by_district=fleets)
             su = u.summary(); pr = p.rate_kmph()
             rows.append(dict(mode=label, n_users=len(u), fleet=fleets,
+                             fleet_total=int(sum(fleets)),
                              model_fleet=model_fleets,
                              wait_min=su['wait_h'].mean*60, wait_se=su['wait_h'].se*60,
                              invehicle_min=su['invehicle_h'].mean*60,
@@ -245,7 +255,11 @@ def main():
                              invehicle_min=su['invehicle_h'].mean*60,
                              invehicle_se=su['invehicle_h'].se*60, walk_min=0.0,
                              user_min=su['total_h'].mean*60, user_se=su['total_h'].se*60,
-                             provider_kmph=pr.mean, provider_se=pr.se))
+                             provider_kmph=pr.mean, provider_se=pr.se,
+                             # None means "unbounded", not "free": an unlimited
+                             # fleet has no vehicle count to price, so it gets no
+                             # priced provider cost rather than a flattering one.
+                             fleet_total=(int(fleet) if fleet is not None else None)))
             print(f"[ok] {lbl}: user {rows[-1]['user_min']:.2f} min, provider {pr.mean:.2f} km/h")
     except Exception as e:
         print(f"[FAIL] on-demand: {type(e).__name__}: {e}")
@@ -289,6 +303,8 @@ def main():
                          walk_min=su['walk_h'].mean*60,
                          user_min=su['total_h'].mean*60, user_se=su['total_h'].se*60,
                          provider_kmph=pr.mean, provider_se=pr.se,
+                         # HCT runs one vehicle per route.
+                         fleet_total=len(_routes),
                          route_cycles_h=[round(r['cycle'],3) for r in _routes],
                          route_km=[round(r['length'],1) for r in _routes],
                          intervals=[round(headway,4)]*len(roots),
@@ -310,14 +326,24 @@ def main():
     # walk is shown because it is the incumbent's second largest component and is
     # zero for every door-to-door mode; hiding it made the fixed route look far
     # better than it is.
-    print(f"\nwr = {args.wr:g}")
+    for r in ok:
+        v = r.get('fleet_total')
+        r['provider_cost'] = (r['provider_kmph'] + args.fleet_cost_rate * v
+                              if v is not None else None)
+
+    print(f"\nwr = {args.wr:g}   (provider cost = travel km/h + "
+          f"{args.fleet_cost_rate:g} per vehicle)")
     print(f"{'mode':<38}{'user min':>16}{'walk':>8}{'wait':>8}{'ride':>8}"
-          f"{'provider km/h':>18}")
+          f"{'travel km/h':>18}{'V':>5}{'provider':>11}")
     for r in sorted(ok, key=lambda x: x['user_min']):
+        v = r.get('fleet_total')
+        pc = r.get('provider_cost')
         print(f"{r['mode'][:37]:<38}{r['user_min']:>9.2f} ±{r['user_se']:<5.2f}"
               f"{r.get('walk_min', 0.0):>8.2f}"
               f"{r['wait_min']:>8.2f}{r['invehicle_min']:>8.2f}"
-              f"{r['provider_kmph']:>11.2f} ±{r['provider_se']:<5.2f}")
+              f"{r['provider_kmph']:>11.2f} ±{r['provider_se']:<5.2f}"
+              f"{(str(v) if v is not None else '-'):>5}"
+              f"{(f'{pc:.2f}' if pc is not None else 'n/a'):>11}")
 
 
 if __name__ == '__main__':
