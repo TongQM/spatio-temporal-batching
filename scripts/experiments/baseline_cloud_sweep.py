@@ -266,6 +266,9 @@ def _result_row(
         "Total travel": result.total_travel_cost,
         "Fleet": result.fleet_size,
         "Raw fleet": result.raw_fleet_size,
+        # What Proposition thm:fleet_lb's closed form asked for, when the
+        # evaluated fleet came from the realised tours instead.
+        "Model fleet": getattr(result, "model_raw_fleet_size", None),
         "Dispatch interval (h)": result.avg_dispatch_interval,
         "ODD cost": result.odd_cost,
         "Provider cost": result.provider_cost,
@@ -1121,6 +1124,7 @@ class _PartitionKSweep:
                 "provider_cost": float(r.provider_cost),
                 "user_time_h": float(r.total_user_time),
                 "raw_fleet": int(r.raw_fleet_size),
+                "model_fleet": getattr(r, "model_raw_fleet_size", None),
                 "T_h": float(r.avg_dispatch_interval),
                 "aggregate_cost": float(sel_cost),
                 "per_rider_cost": float(per_rider_selection_cost(r, wr)),

@@ -122,6 +122,12 @@ class EvaluationResult:
     # run instead of the reader having to take one rule on trust.
     selection_candidates: Optional[List[Dict[str, Any]]] = None
 
+    # What Proposition thm:fleet_lb asked for, when the evaluated fleet was
+    # sized from the realised tours instead.  Kept so the gap between the
+    # model's closed-form rule and what the service actually needs is a number
+    # in the output rather than a thing to rediscover.
+    model_raw_fleet_size: Optional[int] = None
+
     def to_dict(self) -> dict:
         return {
             "name": self.name,
@@ -697,12 +703,51 @@ def simulate_design(
     queue_user = None
     if queueing:
         from lib.crn import sample_demand_scenarios
-        from lib.sim_metrics import simulate_batched
+        from lib.sim_metrics import simulate_batched, district_tour_hours
+        from lib.fleet_sizing import fleet_from_tour_sample
         _scen = demand_scenarios if demand_scenarios is not None else \
             sample_demand_scenarios(geodata, prob_dict, Lambda=float(Lambda),
                                     horizon_h=float(horizon_h),
                                     n_scenarios=int(n_scenarios),
                                     seed=int(crn_seed))
+        # ------------------------------------------------------------------
+        # Re-size the fleet from the tours this simulation will actually run.
+        #
+        # fleet_by_district above comes from optimal_fleet_from_moments, which
+        # is the model's rule and belongs to the DESIGN layer: it certifies the
+        # return time using the BHH closed form.  AGENTS.md draws the line here
+        # -- "the evaluation/simulation layer must not inherit them" -- and
+        # sizing the evaluated fleet with BHH inherits it.  It is not a small
+        # inheritance: the closed form randomises over the number of demands
+        # but takes the tour given that number as its mean-field value, which
+        # at n of order ten is biased low by BHH's finite-n boundary effect and
+        # the nearest-neighbour gap together.  Measured, the certified round
+        # trip ran 1.66x to 2.78x short of the realised 95th percentile, and
+        # two districts with identical demand mass drew different fleets, one
+        # of them at rho = 1.31 with a 62-minute queue behind a 9-minute
+        # headway.  Whichever design happened to contain the worst-predicted
+        # district then lost the comparison to BHH's bias rather than to its
+        # own merits.
+        #
+        # The constraint is unchanged -- smallest V with the vehicle back
+        # within C*V on 1-eps of dispatches.  Only the tour length stops being
+        # an approximation.  Proposition thm:fleet_lb still stands as the rule
+        # the model DESIGNS by; model_fleet_by_district keeps what it asked for
+        # so the two can be reported against each other.
+        # ------------------------------------------------------------------
+        model_fleet_by_district = list(fleet_by_district)
+        model_raw_fleet = int(sum(model_fleet_by_district))
+        _tours = district_tour_hours(
+            _scen, depot_pos, block_district, [float(t) for t in T_dist],
+            float(speed_kmh), n_districts,
+        )
+        for _d in range(n_districts):
+            if T_dist[_d] <= 0:
+                continue
+            _V, _ = fleet_from_tour_sample(_tours[_d], float(T_dist[_d]),
+                                           eps=float(chance_eps))
+            fleet_by_district[_d] = int(_V)
+        raw_fleet_size = int(sum(fleet_by_district))
         _u, _p = simulate_batched(
             _scen, depot_pos, block_district, [float(t) for t in T_dist],
             float(speed_kmh), n_districts,
@@ -778,6 +823,7 @@ def simulate_design(
         provider_cost=provider_cost,
         user_cost=user_cost,
         total_cost=total_cost,
+        model_raw_fleet_size=(model_raw_fleet if queueing else None),
     )
 
 

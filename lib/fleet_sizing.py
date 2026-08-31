@@ -286,3 +286,67 @@ def optimal_fleet_from_moments(
         "q_bar": q_bar_from_moments(T, K_i, speed, beta, cond_sqrt_integral),
         "basis": "proposition thm:fleet_lb",
     }
+
+
+def fleet_from_tour_sample(
+    tour_hours,
+    C_star: float,
+    eps: float = 0.05,
+    V_max: int = 1024,
+) -> Tuple[int, dict]:
+    """Smallest V such that a vehicle is back within C*V on 1-eps of dispatches.
+
+    This is the SAME return-time constraint as Proposition thm:fleet_lb, with
+    the BHH closed form replaced by the realised tours.  It exists because the
+    closed form belongs to the design layer and not to the evaluation layer.
+
+    ``lambda_bar(N, eps)`` correctly randomises over the NUMBER of demands, but
+    the tour length given that number is taken as the deterministic mean-field
+    value ``beta sqrt(n) int sqrt(f^{P_i})``.  At the batch sizes a real service
+    runs -- n of order ten -- that value is biased low: BHH has a finite-n
+    boundary bias of about 1.35x and the nearest-neighbour route adds about
+    1.08x on top.  So the constraint was being checked at the 95th percentile of
+    one random variable and at the biased mean of another, and the promise it
+    makes is not the promise it keeps.  Measured on a 5x5 grid, the certified
+    round trip ran 1.66x to 2.78x short of the realised 95th percentile, and
+    districts with identical demand mass received different fleets: one at
+    rho = 0.63 and one at rho = 1.31, the second with a 62-minute queue against
+    a 9-minute headway.
+
+    Parameters
+    ----------
+    tour_hours : sequence of realised round-trip times (hours), one per
+        dispatch.  The tour must include both depot legs, since the constraint
+        is about the vehicle being back.
+    C_star : the headway (hours).  With V vehicles staggered over the headway,
+        one vehicle has C_star * V hours to return.
+    eps : violation probability, the same eps the design used.
+
+    Returns
+    -------
+    (V, info).  V is 1 when no tour was observed: a district nobody travels to
+    still needs a vehicle assigned to it, and 0 would silently remove it from
+    the fleet cost.
+    """
+    arr = np.asarray(list(tour_hours), dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if C_star <= 0:
+        raise ValueError(f"C_star must be positive, got {C_star}")
+    if arr.size == 0:
+        return 1, {"n_tours": 0, "reason": "no tours observed"}
+
+    # The quantile the constraint is written at.  Using the empirical quantile
+    # rather than a fitted distribution keeps the evaluation free of any
+    # assumption the design made about tour length.
+    q = float(np.quantile(arr, 1.0 - eps))
+    V = int(math.ceil(q / C_star))
+    V = max(1, min(V, V_max))
+    return V, {
+        "n_tours": int(arr.size),
+        "quantile_h": q,
+        "mean_h": float(arr.mean()),
+        "max_h": float(arr.max()),
+        "C_star": float(C_star),
+        "eps": float(eps),
+        "utilisation": float(arr.mean() / (C_star * V)) if V > 0 else float("inf"),
+    }

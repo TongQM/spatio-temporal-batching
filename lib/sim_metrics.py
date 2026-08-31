@@ -89,6 +89,50 @@ class ProviderOutcome:
 _nn_tour = nn_tour
 
 
+def district_tour_hours(
+    scenarios: DemandScenarios,
+    depot_km: np.ndarray,
+    district_of_block: np.ndarray,
+    interval_by_district: Sequence[float],
+    speed_kmh: float,
+    n_districts: int,
+) -> List[np.ndarray]:
+    """Realised round-trip time of every dispatch, per district.
+
+    Windowing here matches simulate_batched exactly: a district's batch is the
+    arrivals in [w*C, (w+1)*C), whatever time the vehicle actually leaves.  The
+    batch therefore does not depend on the fleet, which is what makes it sound
+    to size the fleet from these tours and then simulate with that fleet -- the
+    tours do not move underneath the decision.
+
+    Returned times include both depot legs, because the constraint being sized
+    against is the vehicle being back at the depot, not the last user alighting.
+    """
+    horizon = float(scenarios.horizon_h)
+    depot = np.asarray(depot_km, dtype=float)
+    out: List[List[float]] = [[] for _ in range(n_districts)]
+
+    for s in range(len(scenarios)):
+        pts_all, blk_all = scenarios.scenarios[s], scenarios.block_of[s]
+        t_all = scenarios.times[s]
+        for d in range(n_districts):
+            C = float(interval_by_district[d])
+            if C <= 0:
+                continue
+            in_d = district_of_block[blk_all] == d
+            if not np.any(in_d):
+                continue
+            pts, ts = pts_all[in_d], t_all[in_d]
+            for window in range(int(np.ceil(horizon / C))):
+                lo, hi = window * C, (window + 1) * C
+                m = (ts >= lo) & (ts < min(hi, horizon))
+                if not np.any(m):
+                    continue
+                _order, _cum, total_km = _nn_tour(depot, pts[m])
+                out[d].append(total_km / speed_kmh)
+    return [np.asarray(x, dtype=float) for x in out]
+
+
 def simulate_batched(
     scenarios: DemandScenarios,
     depot_km: np.ndarray,
