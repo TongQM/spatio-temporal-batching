@@ -249,7 +249,7 @@ def test_heuristic_parametric(grid_size=10, num_districts=3, max_iters=100, seed
         district_sizes.append(assigned_count)
         
         # Get district cost from district_info
-        for cost, root, K_i, F_i, T_star in district_info:
+        for cost, root, K_i, F_i, T_star, *_rest in district_info:
             if root == root_id:
                 district_costs.append(cost)
                 break

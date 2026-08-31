@@ -194,17 +194,22 @@ class JointNom(BaselineMethod):
         )
 
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict, J_function,
-                        Lambda, wr, wv, fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE):
+                        Lambda, wr, wv, fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE,
+                        **kwargs):
         sim_geodata = design.service_metadata.get("refined_geodata", geodata)
         sim_prob = design.service_metadata.get("refined_prob_dict", prob_dict)
         sim_omega = design.service_metadata.get("refined_Omega_dict", Omega_dict)
+        # Same capacity and violation probability the design was solved under,
+        # so the fleet the evaluator sizes is the fleet the model asked for
+        # rather than a default.  A caller comparing several services at once
+        # (the sweep) overrides these together with the rest of the shared
+        # evaluator settings, so that every service is scored the same way.
+        sim_kw = dict(chance_eps=self.chance_eps,
+                      vehicle_capacity=self.vehicle_capacity)
+        sim_kw.update(kwargs)
         result = simulate_design(
             design, sim_geodata, sim_prob, sim_omega, J_function, Lambda, wr, wv,
-            fleet_cost_rate=fleet_cost_rate,
-            # Same capacity and violation probability the design was solved
-            # under, so the fleet the evaluator sizes is the fleet the model
-            # asked for rather than a default.
-            chance_eps=self.chance_eps, vehicle_capacity=self.vehicle_capacity,
+            fleet_cost_rate=fleet_cost_rate, **sim_kw,
         )
         return EvaluationResult(name="Joint-Nom",
                                 **{k: v for k, v in result.__dict__.items() if k != 'name'})
@@ -251,17 +256,22 @@ class JointDRO(BaselineMethod):
         )
 
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict, J_function,
-                        Lambda, wr, wv, fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE):
+                        Lambda, wr, wv, fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE,
+                        **kwargs):
         sim_geodata = design.service_metadata.get("refined_geodata", geodata)
         sim_prob = design.service_metadata.get("refined_prob_dict", prob_dict)
         sim_omega = design.service_metadata.get("refined_Omega_dict", Omega_dict)
+        # Same capacity and violation probability the design was solved under,
+        # so the fleet the evaluator sizes is the fleet the model asked for
+        # rather than a default.  A caller comparing several services at once
+        # (the sweep) overrides these together with the rest of the shared
+        # evaluator settings, so that every service is scored the same way.
+        sim_kw = dict(chance_eps=self.chance_eps,
+                      vehicle_capacity=self.vehicle_capacity)
+        sim_kw.update(kwargs)
         result = simulate_design(
             design, sim_geodata, sim_prob, sim_omega, J_function, Lambda, wr, wv,
-            fleet_cost_rate=fleet_cost_rate,
-            # Same capacity and violation probability the design was solved
-            # under, so the fleet the evaluator sizes is the fleet the model
-            # asked for rather than a default.
-            chance_eps=self.chance_eps, vehicle_capacity=self.vehicle_capacity,
+            fleet_cost_rate=fleet_cost_rate, **sim_kw,
         )
         return EvaluationResult(name="Joint-DRO",
                                 **{k: v for k, v in result.__dict__.items() if k != 'name'})

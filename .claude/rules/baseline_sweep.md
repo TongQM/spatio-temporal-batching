@@ -19,8 +19,10 @@ Each cloud point means:
 All clouds live in the same plane, use the same x-/y-axis semantics, and are
 directly comparable.
 
-Default grid: `Λ ∈ {50, 150, 300}` pax/hour, `wr ∈ {0.3, 1.0, 3.0}` →
+Default grid: `Λ ∈ {50, 150, 300}` pax/hour, `wr ∈ {1.0, 3.0, 10.0}` →
 9 points per baseline. Change with `--regime_lambdas` and `--regime_wrs`.
+(The wr default was previously documented as {0.3, 1.0, 3.0}; the script
+default has been {1.0, 3.0, 10.0} — this file now matches the code.)
 
 ### Hyper view (`--view hyper`, diagnostic)
 
@@ -82,17 +84,19 @@ cheat sheet tells you what to expect:
 
 | Baseline | Design uses `Λ` | Design uses `wr`/`wv` | Notes |
 |---|---|---|---|
-| Multi-FR / Multi-FR-Detour | yes | yes | Benders master; `T` over internal `T_values` grid |
-| SP-Lit (Carlsson) | no | no | Fixed `T_fixed` → **regime-insensitive design** |
+| Multi-FR / Multi-FR-Detour | yes | yes | Benders master; `T` over internal `T_values` grid; regime view sweeps a fleet/delta combo grid and picks best by aggregate cost |
+| SP-Lit (Carlsson) | no (per design) | no (per design) | Each `(K, T_fixed)` design is regime-insensitive, but the regime view sweeps a `K × T_fixed` library and **selects best per regime by aggregate cost**, so the plotted point is regime-responsive through selection. Designs are memoized across regime points (`regime_insensitive=True` in `_PartitionKSweep`). |
 | TP-Lit (Liu) | yes | partial | Uses `Λ·T` for fleet sizing |
-| Joint-Nom / Joint-DRO | yes | yes | Newton `T*` uses `wr/wv` |
-| VCC | yes | no | `Λ` drives planning horizon only |
-| OD (FullyOD) | no | no | Fixed `T_min` → **regime-insensitive design** |
+| Joint-Nom / Joint-DRO | yes | yes | Newton `T*` uses `wr/wv`; regime view additionally sweeps `K` and picks best by aggregate cost |
+| VCC | yes | partial | Regime view sweeps `fleet_size_grid=[5,10,20,30,50] × max_walk_grid=[0.1,0.3,0.5]`, best per regime by aggregate cost; `wr` also enters VCC's route-construction objective |
+| OD (FullyOD) | no (per design) | selection only | Fixed `T_min`; regime view sweeps `fleet_size_grid=[5,10,15,20,30,50,80]`, best per regime by aggregate cost |
 
-For regime-insensitive designs the cloud answers "how does this fixed
-design behave when the world around it changes" — a legitimate data point
-and explicitly called out in the regime-view `varying_note` for that
-baseline. Do **not** describe them as if they were re-optimizing.
+Interpretation note: for SP-Lit and OD the *individual designs* remain
+regime-insensitive, but a regime-view cloud point is "the best design from a
+fixed library at this regime", not a single fixed design carried across the
+grid. Do not describe those points as one fixed design reacting to the
+world, and do not describe them as full re-optimization either — the library
+is fixed; only the selection responds to `(Λ, wr)`.
 
 ### Fleet-size parity across baselines
 
@@ -100,29 +104,33 @@ Regime view is set up so baselines with **scheduled** vehicles all operate
 at roughly the same fleet scale, tied to `--districts`:
 
 - Partition methods (SP-Lit, Joint-Nom, Joint-DRO) dispatch one tour per
-  district, so their effective fleet is ≈ `K = --districts` (maybe +1 per
-  district if utilization exceeds one vehicle-period).
-- FR / FR-Detour: `max_fleet` is deliberately left unset in
-  `_build_regime_specs`, so the `FRDetour` constructor's fall-back
-  (`fleet_budget = num_districts`, see
-  [lib/baselines/fr_detour.py:2351](lib/baselines/fr_detour.py)) gives FR
-  exactly `K` vehicles. This matches SP-Lit's fleet footprint and makes
-  FR vs partition a routing-structure comparison, not a fleet-scale one.
+  district; the regime view sweeps `K ∈ {2..6}` and picks best per regime,
+  so effective fleet is the selected `K` (maybe +1 per district if
+  utilization exceeds one vehicle-period).
+- FR / FR-Detour: the regime view sweeps an explicit fleet grid
+  (Multi-FR: fleet ∈ {3, 5, 8, 12} at delta=0; Multi-FR-Detour:
+  delta ∈ {0.5, 1.0} × fleet ∈ {3, 5}) and picks best per regime by
+  aggregate cost. **The old strict fleet-parity rule (FR pinned to
+  exactly `K = --districts` vehicles via the constructor fall-back) no
+  longer holds** — FR vs partition is now best-of-grid vs best-of-grid,
+  a service-structure comparison at each method's preferred scale, not a
+  fixed-fleet comparison. Keep this in mind when attributing differences
+  to routing structure alone.
 
-Baselines with **unscheduled** vehicles do NOT fit this parity rule and
-are on a different fleet axis by design:
+Baselines with **unscheduled** vehicles are on their own fleet axis:
 
-- OD: fully on-demand; every request can trigger its own vehicle. Its
-  effective fleet is whatever the simulation draws, typically ≫ K.
-- VCC: currently hardcoded `fleet_size = 30` in `_build_regime_specs`.
-  This is NOT comparable to partition/FR on the fleet axis — VCC at `K=3`
-  vehicles would be broken (the DAR-VCC model assumes enough vehicles to
-  absorb request overlap with walk-tolerance slack). Treat VCC cloud
-  position as "VCC at its own scale" and not a direct fleet-for-fleet
-  comparison with SP-Lit or FR.
+- OD: fully on-demand; sweeps `fleet_size_grid=[5,10,15,20,30,50,80]`,
+  best per regime by aggregate cost.
+- VCC: sweeps `fleet_size_grid=[5,10,20,30,50] × max_walk_grid=[0.1,0.3,0.5]`,
+  best per regime by aggregate cost (previously documented as hardcoded
+  fleet 30 — stale). VCC at `K=3` vehicles would be broken (the DAR-VCC
+  model assumes enough vehicles to absorb request overlap with
+  walk-tolerance slack), so treat VCC cloud position as "VCC at its own
+  best scale", not a fleet-for-fleet comparison with SP-Lit or FR.
 
-When you add a new scheduled baseline, wire it through the same
-`num_districts` → fleet-budget default so the fleet-parity rule holds.
+When you add a new scheduled baseline to the regime view, give it a
+best-of-grid wrapper (or ctor grid) consistent with the above, and state
+its grid in the `varying_note`.
 
 ### Cost-weight interpretation for `wr`
 
@@ -144,6 +152,10 @@ across baselines. The two conventions coexist in the codebase:
     the **selection criterion** when sweeping over fleet-size candidates.
     This is a post-hoc selection rule, not part of the original
     optimisation — the simulation itself still reports per-rider metrics.
+    The rule is centralized in
+    `lib/baselines/base.aggregate_selection_cost(result, Lambda, wr)`;
+    use that helper (OD, VCC, the sweep wrappers, and multi_city_sweep
+    all do) instead of re-implementing the formula.
 
 **Consequence**: partition methods' `T*` responds weakly to `Λ` in the
 wait dimension (only via `√Λ` in the tour), while FR's `T*` responds
@@ -195,7 +207,15 @@ asymmetry in mind.
   - `summary.csv`
   - `setting_01.json … setting_NN.json` — per-setting cache. `--resume`
     reuses these without recomputing, so the same output folder can be
-    iterated on.
+    iterated on. A cached file is only reused if its stored `setting`
+    payload matches the current sweep's setting at that index (guards
+    against grid/view/ordering changes silently mis-attributing stale
+    results). `--resume` requires `--out_dir` to point at the previous
+    folder — the default output dir is timestamped, so resume without
+    `--out_dir` finds nothing (the script warns about this).
+- Failed settings no longer vanish silently: they are printed in a
+  warning summary at the end of the run and recorded under
+  `failed_settings` in `aggregate_results.json`.
 
 ## Adding a new baseline
 

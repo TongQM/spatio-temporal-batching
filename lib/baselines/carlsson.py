@@ -24,12 +24,9 @@ import numpy as np
 
 from lib.baselines.base import (
     BETA, BaselineMethod, EvaluationResult, ServiceDesign,
-    VEHICLE_SPEED_KMH, _effective_fleet_size, _get_pos, _nn_tsp_route,
-    _newton_T_star, _bhh_alpha,
+    _get_pos, _newton_T_star, _bhh_alpha,
 )
 from lib.constants import DEFAULT_FLEET_COST_RATE
-from lib.moments import district_moments
-from lib.fleet_sizing import optimal_fleet_from_moments
 
 
 # ---------------------------------------------------------------------------
@@ -356,189 +353,6 @@ def _recursive_partition(
 
 
 # ---------------------------------------------------------------------------
-# Continuous-space last-mile simulation for Spatial-only
-# ---------------------------------------------------------------------------
-
-def _simulate_carlsson_design(
-    design: ServiceDesign,
-    geodata,
-    prob_dict: Dict[str, float],
-    Lambda: float,
-    wr: float,
-    resolution: int,
-    fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE,
-    n_scenarios: int = 500,
-) -> EvaluationResult:
-    """Passenger-level simulation for depot-origin last-mile service.
-
-    In each district and dispatch cycle:
-      1. Sample passenger arrivals to the depot via a Poisson process.
-      2. Sample each passenger's destination from the continuous density.
-      3. Batch all passengers to the next dispatch.
-      4. Route a district vehicle from the depot to destinations via NN.
-      5. Measure realized wait and in-vehicle time per passenger.
-    """
-    block_ids = geodata.short_geoid_list
-    block_pos_m = np.array([_get_pos(geodata, b) for b in block_ids], dtype=float)
-    block_pos_km = block_pos_m / 1000.0
-    depot_idx = block_ids.index(design.depot_id)
-    depot_pos_km = block_pos_km[depot_idx]
-
-    assignment = design.assignment
-    if assignment is None:
-        raise ValueError("Carlsson simulation requires a partition assignment.")
-
-    roots = [i for i in range(len(block_ids)) if round(assignment[i, i]) == 1]
-    root_to_district = {root_idx: d for d, root_idx in enumerate(roots)}
-    block_district = np.full(len(block_ids), -1, dtype=int)
-    for root_idx, d in root_to_district.items():
-        for j in range(len(block_ids)):
-            if round(assignment[j, root_idx]) == 1:
-                block_district[j] = d
-
-    depot_pos_m = block_pos_m[depot_idx]
-    grid_pos_m, _, _ = _build_grid(geodata, prob_dict, depot_pos_m, resolution)
-    grid_pos_km = grid_pos_m / 1000.0
-
-    span_km = block_pos_km.max(axis=0) - block_pos_km.min(axis=0)
-    pad_km = float(span_km.max()) * 0.05 + 0.05
-    lo_km = block_pos_km.min(axis=0) - pad_km
-    hi_km = block_pos_km.max(axis=0) + pad_km
-    xs = np.linspace(lo_km[0], hi_km[0], resolution)
-    ys = np.linspace(lo_km[1], hi_km[1], resolution)
-    dA = float((xs[1] - xs[0]) * (ys[1] - ys[0])) if resolution > 1 else 1.0
-    cell_dx = float(xs[1] - xs[0]) if len(xs) > 1 else 0.0
-    cell_dy = float(ys[1] - ys[0]) if len(ys) > 1 else 0.0
-
-    dists_gb = np.linalg.norm(
-        grid_pos_m[:, None, :] - block_pos_m[None, :, :], axis=2,
-    )
-    nearest_block = np.argmin(dists_gb, axis=1)
-    areas_km2 = np.array([max(float(geodata.get_area(b)), 1e-12) for b in block_ids])
-    probs = np.array([prob_dict.get(b, 0.0) for b in block_ids])
-    f_dA = np.maximum(probs[nearest_block] / areas_km2[nearest_block], 0.0) * dA
-
-    grid_label = design.service_metadata.get("grid_label")
-    if grid_label is None or len(grid_label) != len(grid_pos_km):
-        grid_label = block_district[nearest_block]
-    else:
-        grid_label = np.asarray(grid_label, dtype=int)
-
-    district_cells = []
-    T_dist = []
-    root_ids = []
-    for d, root_idx in enumerate(roots):
-        root_id = block_ids[root_idx]
-        root_ids.append(root_id)
-        T_i = float(design.dispatch_intervals.get(root_id, 1.0))
-        T_dist.append(T_i)
-
-        cell_idx = np.where(grid_label == d)[0]
-        mass = f_dA[cell_idx]
-        total_mass = float(mass.sum())
-        if len(cell_idx) > 0 and total_mass > 1e-15:
-            cell_prob = mass / total_mass
-        else:
-            cell_prob = np.ones(max(len(cell_idx), 1), dtype=float) / max(len(cell_idx), 1)
-        district_cells.append((cell_idx, grid_pos_km[cell_idx], cell_prob, total_mass))
-
-    rng = np.random.default_rng(42)
-
-    total_wait_h = 0.0
-    total_invehicle_h = 0.0
-    total_passengers = 0
-    route_km_sum = np.zeros(len(roots), dtype=float)
-
-    for s in range(n_scenarios):
-        for d, root_id in enumerate(root_ids):
-            T_i = T_dist[d]
-            cell_idx, cell_pos_km, cell_prob, district_mass = district_cells[d]
-            if len(cell_idx) == 0 or district_mass <= 1e-15:
-                continue
-
-            n_d = int(rng.poisson(Lambda * T_i * district_mass))
-            if n_d == 0:
-                continue
-
-            arrivals = rng.uniform(0.0, T_i, size=n_d)
-            waits = T_i - arrivals
-
-            sampled = rng.choice(len(cell_idx), size=n_d, p=cell_prob)
-            dest_points = cell_pos_km[sampled].copy()
-            dest_points[:, 0] += rng.uniform(-0.5 * cell_dx, 0.5 * cell_dx, size=n_d)
-            dest_points[:, 1] += rng.uniform(-0.5 * cell_dy, 0.5 * cell_dy, size=n_d)
-
-            _, cumulative_km, route_km = _nn_tsp_route(depot_pos_km, dest_points)
-            invehicle_h = cumulative_km / VEHICLE_SPEED_KMH
-
-            total_wait_h += float(waits.sum())
-            total_invehicle_h += float(invehicle_h.sum())
-            total_passengers += n_d
-            route_km_sum[d] += route_km
-
-    avg_route_km = route_km_sum / max(n_scenarios, 1)
-    provider_travel_rate = float(sum(
-        avg_route_km[d] / max(T_dist[d], 1e-9) for d in range(len(T_dist))
-    ))
-    fleet_size = float(sum(
-        avg_route_km[d] / (VEHICLE_SPEED_KMH * max(T_dist[d], 1e-9))
-        for d in range(len(T_dist))
-    ))
-    # Effective fleet from the model's own rule (Proposition thm:fleet_lb), the
-    # same rule the joint methods use.  This previously called
-    # _effective_fleet_size positionally, which supplies none of the demand
-    # moments, so it fell through to the utilisation proxy ceil(tour/(speed*T))
-    # while the joint design was sized by the capacity and return-time chance
-    # constraints.  Two different fleet rules is not a difference between
-    # service designs, and with a non-zero fleet_cost_rate it lands straight in
-    # provider cost -- the four-city sweep prices fleet at 4.0 per vehicle.
-    _eps = float(getattr(geodata, 'chance_eps', 0.05))
-    _cap = float(getattr(geodata, 'vehicle_capacity', 12.0))
-    _mom = {m.root: m for m in district_moments(design, geodata, prob_dict)}
-    raw_fleet_size = 0
-    for d, root_id in enumerate(root_ids):
-        m = _mom.get(root_id)
-        if m is None:
-            continue
-        V_i, _T_i, _info = optimal_fleet_from_moments(
-            C_star=float(T_dist[d]), K_i=m.K_i, mass=m.mass,
-            sqrt_integral=m.alpha, Lambda=float(Lambda), beta=BETA,
-            speed=VEHICLE_SPEED_KMH, eps=_eps, Q=_cap,
-        )
-        raw_fleet_size += max(int(V_i), 1)
-    raw_fleet_size = int(raw_fleet_size)
-
-    if total_passengers > 0:
-        avg_wait_h = total_wait_h / total_passengers
-        avg_invehicle_h = total_invehicle_h / total_passengers
-    else:
-        avg_wait_h = 0.0
-        avg_invehicle_h = 0.0
-
-    total_user_time = avg_wait_h + avg_invehicle_h
-    avg_dispatch_interval = float(np.mean(T_dist)) if T_dist else 0.0
-    user_cost = wr * total_user_time
-
-    return EvaluationResult(
-        name=design.name,
-        avg_wait_time=avg_wait_h,
-        avg_invehicle_time=avg_invehicle_h,
-        avg_walk_time=0.0,
-        total_user_time=total_user_time,
-        linehaul_cost=0.0,
-        in_district_cost=provider_travel_rate,
-        total_travel_cost=provider_travel_rate,
-        fleet_size=fleet_size,
-        raw_fleet_size=raw_fleet_size,
-        avg_dispatch_interval=avg_dispatch_interval,
-        odd_cost=0.0,
-        provider_cost=provider_travel_rate + fleet_cost_rate * raw_fleet_size,
-        user_cost=user_cost,
-        total_cost=provider_travel_rate + fleet_cost_rate * raw_fleet_size + user_cost,
-    )
-
-
-# ---------------------------------------------------------------------------
 # Baseline class
 # ---------------------------------------------------------------------------
 
@@ -695,27 +509,17 @@ class CarlssonPartition(BaselineMethod):
             },
         )
 
-    def custom_simulate(
-        self,
-        design: ServiceDesign,
-        geodata,
-        prob_dict: Dict[str, float],
-        Omega_dict,
-        J_function: Callable,
-        Lambda: float,
-        wr: float,
-        wv: float,
-        fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE,
-    ) -> EvaluationResult:
-        return _simulate_carlsson_design(
-            design=design,
-            geodata=geodata,
-            prob_dict=prob_dict,
-            Lambda=Lambda,
-            wr=wr,
-            fleet_cost_rate=fleet_cost_rate,
-            resolution=int(design.service_metadata.get("resolution", self.resolution)),
-        )
+    # No custom_simulate.  This class used to carry its own passenger-level
+    # simulation (`_simulate_carlsson_design`): its own grid sampler, its own
+    # rng(42), its own speed constant, and no vehicle availability at all, so
+    # its riders were always picked up on schedule while the joint methods'
+    # riders queued behind a finite fleet.  Two evaluators is not a difference
+    # between service designs.  Spatial-only now goes through the shared
+    # `simulate_design`, exactly like Joint-Nom and Joint-DRO; only the DESIGN
+    # (ham-sandwich cuts, exogenous T) is Carlsson's.  Dropping the private
+    # evaluator moves nothing on its own -- with queueing off the two agree to
+    # within ~1-3% on wait, tour length and fleet -- what it buys is that
+    # turning queueing on now reaches Spatial-only too.
 
     def evaluate(
         self,
@@ -730,10 +534,13 @@ class CarlssonPartition(BaselineMethod):
         fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE,
         beta: float = BETA,
         road_network=None,
+        **kwargs,
     ) -> EvaluationResult:
-        result = self.custom_simulate(
+        from lib.baselines.base import simulate_design
+        result = simulate_design(
             design, geodata, prob_dict, Omega_dict, J_function,
-            Lambda, wr, wv, fleet_cost_rate,
+            Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate, beta=beta,
+            **kwargs,
         )
         return EvaluationResult(
             name=self._name,

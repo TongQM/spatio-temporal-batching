@@ -156,7 +156,8 @@ def test_other_evaluators_already_measure_per_user():
     """Guard the ones that were already correct, so a refactor cannot regress them."""
     import pathlib as _p
     expect = {
-        "lib/baselines/carlsson.py":      "cumulative_km",
+        # carlsson.py is absent on purpose: Spatial-only has no evaluator of its
+        # own any more and is measured by simulate_design, guarded above.
         "lib/baselines/fully_od.py":      "one_way_km",
         "lib/baselines/vcc.py":           "departure_h",
         "lib/baselines/temporal_only.py": "_delivery_times_from_routes",

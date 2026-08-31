@@ -512,6 +512,37 @@ def _parse_args() -> argparse.Namespace:
         help="Violation probability for the capacity chance constraint.",
     )
     parser.add_argument(
+        "--no_queueing",
+        dest="queueing",
+        action="store_false",
+        help=(
+            "Evaluate partition designs assuming a vehicle is always free at "
+            "the dispatch boundary, so every rider waits exactly T/2. Default "
+            "is OFF: the shared evaluator runs consecutive windows over "
+            "--horizon_h and holds a dispatch until one of the district's V_i "
+            "vehicles is back, which is what makes the reported wait reflect "
+            "the fleet the return-time chance constraint actually bought. "
+            "Turn this on only to reproduce pre-2026-08 numbers."
+        ),
+    )
+    parser.set_defaults(queueing=True)
+    parser.add_argument(
+        "--horizon_h",
+        type=float,
+        default=6.0,
+        help="Hours simulated per scenario when queueing is on.",
+    )
+    parser.add_argument(
+        "--crn_seed",
+        type=int,
+        default=20260830,
+        help=(
+            "Seed for the shared demand draws. Fixed by the regime, not the "
+            "method, so services compared at the same (Lambda, horizon) see "
+            "identical arrivals."
+        ),
+    )
+    parser.add_argument(
         "--regime_lambdas",
         type=float,
         nargs="+",
@@ -906,6 +937,22 @@ def _od_fleet_grid(Lambda: float) -> List[int]:
     return sorted(set(raw))
 
 
+def _shared_sim_kwargs(args) -> Dict[str, Any]:
+    """Evaluation settings every partition baseline is scored under.
+
+    One dict, built once from the CLI, handed to Spatial-only, Joint-Nom and
+    Joint-DRO alike.  Services may design differently; they are not allowed to
+    be evaluated differently.
+    """
+    return {
+        "queueing": bool(getattr(args, "queueing", True)),
+        "horizon_h": float(getattr(args, "horizon_h", 6.0)),
+        "crn_seed": int(getattr(args, "crn_seed", 20260830)),
+        "vehicle_capacity": float(args.vehicle_capacity),
+        "chance_eps": float(args.capacity_eps),
+    }
+
+
 # Designs for regime-insensitive baselines (design ignores Lambda/wr/wv) are
 # memoized per process so the regime grid re-simulates but does not re-solve.
 _REGIME_INSENSITIVE_DESIGN_MEMO: Dict[Any, Any] = {}
@@ -922,6 +969,7 @@ class _PartitionKSweep:
 
     def __init__(self, base_cls, k_grid, ctor_grid=None,
                  regime_insensitive=False, screen_capacity=None, screen_eps=0.05,
+                 sim_kwargs=None,
                  **base_kwargs):
         """Sweep partition method over K and (optionally) a constructor-arg grid.
 
@@ -951,6 +999,15 @@ class _PartitionKSweep:
         self.screen_capacity = screen_capacity
         self.screen_eps = float(screen_eps)
         self.regime_insensitive = bool(regime_insensitive)
+        # Evaluation-side settings for the shared `simulate_design` (queueing,
+        # speed, horizon, CRN seed).  Kept apart from base_kwargs, which are
+        # constructor arguments of the DESIGN class: the whole point is that
+        # every partition method is scored by the same evaluator under the same
+        # settings while designing however it likes.  Not forwarded to a
+        # baseline that brings its own custom_simulate (Temporal-only), which
+        # models vehicle availability its own way.
+        self.sim_kwargs = dict(sim_kwargs or {})
+        self._warned_sim_kwargs = False
         self.base_kwargs = base_kwargs
 
     def _iter_ctor_combos(self):
@@ -1007,14 +1064,31 @@ class _PartitionKSweep:
                 if memo_key is not None:
                     _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key] = d
             if hasattr(method, "custom_simulate"):
+                # A baseline's own custom_simulate takes the shared evaluator
+                # settings only if it declares **kwargs to pass them down.
+                # Temporal-only does not: it models driver availability its own
+                # way (Liu and Luo's carryover), so `queueing` has no meaning
+                # there.  Say so rather than dropping the settings quietly.
+                import inspect as _inspect
+                _accepts = any(
+                    q.kind is q.VAR_KEYWORD
+                    for q in _inspect.signature(method.custom_simulate).parameters.values()
+                )
+                if self.sim_kwargs and not _accepts and not self._warned_sim_kwargs:
+                    self._warned_sim_kwargs = True
+                    print(f"      [eval] {self.base_cls.__name__}.custom_simulate does not "
+                          f"take the shared evaluator settings "
+                          f"({', '.join(sorted(self.sim_kwargs))}); it simulates on its own terms")
                 r = method.custom_simulate(
                     d, geodata, prob_dict, Omega_dict, J_function,
                     Lambda, wr, wv, fleet_cost_rate,
+                    **(self.sim_kwargs if _accepts else {}),
                 )
             else:
                 r = simulate_design(
                     d, geodata, prob_dict, Omega_dict, J_function,
                     Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate,
+                    **self.sim_kwargs,
                 )
             n_total += 1
             if self.screen_capacity is not None:
@@ -1230,6 +1304,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 k_grid=[2, 3, 4, 5, 6],
                 ctor_grid={"T_fixed": [0.1, 0.2, 0.3, 0.5, 0.8, 1.0]},
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
+                sim_kwargs=_shared_sim_kwargs(args),
                 # CarlssonPartition.design with fixed T_fixed ignores
                 # (Lambda, wr, wv): memoize designs across regime points.
                 regime_insensitive=True,
@@ -1272,8 +1347,10 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 JointNom, k_grid=[2, 3, 4, 5, 6],
                 max_iters=args.rs_iters,
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
+                # Constructor args: these drive the DESIGN's fleet binary search.
                 vehicle_capacity=args.vehicle_capacity,
                 chance_eps=args.capacity_eps,
+                sim_kwargs=_shared_sim_kwargs(args),
             ),
         },
         "joint_dro": {
@@ -1290,6 +1367,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
                 vehicle_capacity=args.vehicle_capacity,
                 chance_eps=args.capacity_eps,
+                sim_kwargs=_shared_sim_kwargs(args),
             ),
         },
         "vcc": {
@@ -1490,6 +1568,14 @@ def main() -> None:
             else None
         ),
         "fleet_cost_rate": args.fleet_cost_rate,
+        # The evaluation standard every partition service was scored under.
+        # Without these the numbers cannot be told apart from a run where
+        # riders were never held up by a busy vehicle.
+        "queueing": bool(args.queueing),
+        "horizon_h": float(args.horizon_h),
+        "crn_seed": int(args.crn_seed),
+        "vehicle_capacity": float(args.vehicle_capacity),
+        "capacity_eps": float(args.capacity_eps),
         "epsilon": args.epsilon,
         "use_odd": args.use_odd,
         "services": list(service_specs.keys()),

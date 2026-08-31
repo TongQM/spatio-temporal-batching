@@ -100,19 +100,30 @@ def test_one_fleet_rule_for_every_partition_evaluator():
         "simulate_design must size its fleet by the model's rule, not a proxy")
 
 
-def test_carlsson_uses_the_shared_fleet_rule():
-    """Carlsson had no fleet decision, so its fleet is an evaluation choice.
+def test_carlsson_has_no_private_evaluator():
+    """Spatial-only must be scored by the shared evaluator, not one of its own.
 
-    It must therefore follow the common standard rather than a proxy of its own.
-    TemporalOnly is deliberately excluded: it optimises its fleet in an APT LP,
-    which is part of its method, not an evaluation artefact.
+    Carlsson contributes a DESIGN (ham-sandwich cuts, exogenous T); it has no
+    fleet decision and no queue model, so every number downstream of the design
+    is an evaluation choice.  It used to make those choices privately -- its own
+    grid sampler, its own rng, its own speed constant, and riders who were never
+    held up by a busy vehicle -- while the joint methods' riders queued behind a
+    finite fleet.  The comparison then partly measured which evaluator was
+    kinder.  TemporalOnly is deliberately excluded: it optimises its fleet in an
+    APT LP and carries driver availability across periods, which is part of its
+    method, not an evaluation artefact.
     """
     import pathlib
+    from lib.baselines.carlsson import CarlssonPartition
+    assert not hasattr(CarlssonPartition, "custom_simulate"), (
+        "CarlssonPartition defines custom_simulate again; it must fall through "
+        "to lib.baselines.base.simulate_design so that Spatial-only, Joint-Nom "
+        "and Joint-DRO are scored by one evaluator")
     src = pathlib.Path("lib/baselines/carlsson.py").read_text()
-    assert "optimal_fleet_from_moments" in src, (
-        "carlsson must size its effective fleet by the shared rule")
-    assert "_effective_fleet_size(float(avg_route_km" not in src, (
-        "carlsson still calls the utilisation proxy")
+    for banned in ("rng.poisson", "optimal_fleet_from_moments", "_effective_fleet_size"):
+        assert banned not in src, (
+            f"carlsson.py references {banned}: it is sampling demand or sizing a "
+            f"fleet again, which is the shared evaluator's job")
 
 
 def test_one_linehaul_and_one_alpha():
@@ -136,7 +147,7 @@ if __name__ == "__main__":
     check("cumulative vs total stay distinct", test_cumulative_is_the_ride_and_total_includes_the_return)
     check("empty and single point", test_empty_and_single_point)
     check("one fleet rule for partition evaluators", test_one_fleet_rule_for_every_partition_evaluator)
-    check("carlsson uses the shared fleet rule", test_carlsson_uses_the_shared_fleet_rule)
+    check("carlsson has no private evaluator", test_carlsson_has_no_private_evaluator)
     check("one linehaul and one alpha", test_one_linehaul_and_one_alpha)
     print()
     if _fail:

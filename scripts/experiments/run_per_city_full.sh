@@ -7,10 +7,21 @@
 
 set -euo pipefail
 
-source /opt/homebrew/Caskroom/miniconda/base/etc/profile.d/conda.sh
+source "$(conda info --base 2>/dev/null || echo "$HOME/miniconda3")/etc/profile.d/conda.sh"
 conda activate optimization
 
-ALL_SERVICES="joint_nom joint_dro sp_lit od vcc multi_fr tp_lit"
+ALL_SERVICES="${SERVICES:-joint_nom joint_dro sp_lit od vcc multi_fr tp_lit}"
+
+# Arrival rates.  The old 50/150/300 grid was set before the shared capacity
+# screen existed: at Lambda=300 a 12-seat vehicle cannot serve a district on any
+# interval long enough to be worth batching, so most of the grid was infeasible
+# rather than informative.  25/50/100 spans light to heavy on the same fleet.
+LAMBDAS="${LAMBDAS:-25 50 100}"
+
+# Fresh output root per evaluation standard.  --resume matches on the SETTING
+# only, so pointing a re-run at a directory written by an older evaluator would
+# silently reuse numbers produced under different rules.
+OUT_ROOT="${OUT_ROOT:-results/baseline_clouds/cities_queueing}"
 
 run_city() {
   local CITY="$1"
@@ -19,7 +30,7 @@ run_city() {
   echo "========================================"
   echo "  CITY: $CITY  (subset_size=$SUBSET_SIZE, population-weighted demand)"
   echo "========================================"
-  local OUT="results/baseline_clouds/cities_road/${CITY}"
+  local OUT="${OUT_ROOT}/${CITY}"
   python scripts/experiments/baseline_cloud_sweep.py \
     --view regime \
     --mode real \
@@ -29,7 +40,7 @@ run_city() {
     --real_subset_size "$SUBSET_SIZE" \
     --real_use_population_prob \
     --population_json "data/city_bg_populations/${CITY}.json" \
-    --regime_lambdas 50 150 300 \
+    --regime_lambdas $LAMBDAS \
     --regime_wrs 1 3 10 \
     --epsilon 0.5 \
     --fleet_cost_rate 4.0 \
@@ -48,4 +59,4 @@ run_city chicago    "data/tiger_2023/tl_2023_17_bg/tl_2023_17_bg.shp"           
 run_city manhattan  "data/tiger_2023/tl_2023_36_bg/tl_2023_36_bg.shp"                    50
 run_city la         "data/tiger_2023/tl_2023_06_bg/tl_2023_06_bg.shp"                    25
 
-echo "Done. Results in results/baseline_clouds/cities_pop/"
+echo "Done. Results in ${OUT_ROOT}/"
