@@ -28,6 +28,47 @@ def _cache_path(key: str, cache_dir: str, suffix: str) -> str:
     return os.path.join(cache_dir, f"road_{suffix}_{h}.pkl")
 
 
+def _install_numpy2_pickle_aliases() -> None:
+    """Let numpy 1.x read a cache pickled under numpy 2.x.
+
+    numpy 2 moved its C internals to ``numpy._core``, and array pickles name that
+    module.  Under numpy 1 the import fails, so a cache written by whichever
+    environment last touched this machine kills the run that reads it -- the
+    four-city sweep died on the first city with ModuleNotFoundError before a
+    single design was solved.  The submodules are the same objects under both
+    layouts, so aliasing is enough to unpickle; nothing else about the process
+    changes.
+    """
+    import sys
+    if hasattr(np, "_core"):
+        return  # numpy 2.x: nothing to alias
+    core = getattr(np, "core", None)
+    if core is None:
+        return
+    sys.modules.setdefault("numpy._core", core)
+    for _sub in ("multiarray", "umath", "numeric", "_multiarray_umath",
+                 "numerictypes", "overrides"):
+        _mod = getattr(core, _sub, None)
+        if _mod is not None:
+            sys.modules.setdefault(f"numpy._core.{_sub}", _mod)
+
+
+def _load_graph_cache(path: str):
+    """Read a cached OSM graph, or return None if the cache is unreadable.
+
+    A cache that cannot be read is not a failure: the graph can always be
+    fetched again.  Raising here turns a stale file into a dead run.
+    """
+    _install_numpy2_pickle_aliases()
+    try:
+        with open(path, "rb") as f:
+            return pickle.load(f)
+    except Exception as exc:
+        logger.warning("Ignoring unreadable road-network cache %s (%s: %s); "
+                       "refetching", path, type(exc).__name__, exc)
+        return None
+
+
 class RoadNetwork:
     """Road network built from OSMnx, with shortest-path distance queries.
 
@@ -58,10 +99,9 @@ class RoadNetwork:
         os.makedirs(cache_dir, exist_ok=True)
         key = f"bbox:{north:.5f}:{south:.5f}:{east:.5f}:{west:.5f}:{network_type}"
         path = _cache_path(key, cache_dir, 'graph')
-        if os.path.exists(path):
-            logger.info(f"Loading cached road network from {path}")
-            with open(path, 'rb') as f:
-                G = pickle.load(f)
+        G = _load_graph_cache(path) if os.path.exists(path) else None
+        if G is not None:
+            logger.info(f"Loaded cached road network from {path}")
         else:
             logger.info(f"Fetching road network for bbox ({north},{south},{east},{west})")
             # osmnx 2.x: graph_from_bbox takes a tuple (left, bottom, right, top) = (west, south, east, north)
@@ -85,10 +125,9 @@ class RoadNetwork:
         os.makedirs(cache_dir, exist_ok=True)
         key = f"place:{city_name}:{network_type}"
         path = _cache_path(key, cache_dir, 'graph')
-        if os.path.exists(path):
-            logger.info(f"Loading cached road network from {path}")
-            with open(path, 'rb') as f:
-                G = pickle.load(f)
+        G = _load_graph_cache(path) if os.path.exists(path) else None
+        if G is not None:
+            logger.info(f"Loaded cached road network from {path}")
         else:
             logger.info(f"Fetching road network for '{city_name}'")
             G = ox.graph_from_place(city_name, network_type=network_type)
