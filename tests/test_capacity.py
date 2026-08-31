@@ -156,6 +156,35 @@ def test_joint_methods_forward_capacity_to_the_solver():
         assert m.chance_eps == 0.01, f"{cls.__name__} dropped chance_eps"
 
 
+def test_a_design_from_another_block_space_is_refused():
+    """A shape mismatch must raise, not silently score the wrong districts.
+
+    The joint baselines refine a synthetic grid before solving, so a 5x5 design
+    carries a 100x100 assignment.  Screening that against the original 25-block
+    geodata succeeded -- every index was in range -- and returned loads for
+    districts that do not exist.  A wrong answer here is indistinguishable from
+    a right one, which is worse than an exception.
+    """
+    import numpy as np
+    from lib.capacity import district_loads
+
+    class _Geo:
+        short_geoid_list = [f"B{i:03d}" for i in range(25)]
+
+    refined = np.eye(100)
+    design = type("D", (), {
+        "assignment": refined,
+        "dispatch_intervals": {"B000": 0.5},
+        "service_metadata": {},
+    })()
+    try:
+        district_loads(design, _Geo(), {b: 1 / 25 for b in _Geo.short_geoid_list}, 25.0)
+    except ValueError as e:
+        assert "different block sets" in str(e), e
+        return
+    raise AssertionError("a 100x100 assignment against 25 blocks must raise")
+
+
 if __name__ == "__main__":
     print("shared capacity screen")
     check("load = Lambda * mass * interval", test_load_is_lambda_times_mass_times_interval)
@@ -166,6 +195,7 @@ if __name__ == "__main__":
     check("worst district decides", test_worst_district_decides)
     check("every baseline accepts the sweep's capacity arg", test_every_baseline_accepts_the_capacity_argument_the_sweep_passes)
     check("joint methods forward capacity", test_joint_methods_forward_capacity_to_the_solver)
+    check("design from another block space refused", test_a_design_from_another_block_space_is_refused)
     print()
     if _fail:
         print(f"FAILED {len(_fail)}: {', '.join(_fail)}"); sys.exit(1)

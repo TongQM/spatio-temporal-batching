@@ -65,6 +65,24 @@ def district_loads(design, geodata, prob_dict: Dict[str, float],
 
     block_ids = geodata.short_geoid_list
     N = len(block_ids)
+
+    # The design and the geodata must describe the same blocks.  The joint
+    # baselines refine a synthetic grid before solving (synthetic_refine_factor),
+    # so their assignment is in the REFINED index space while the caller usually
+    # still holds the original geodata.  Indexing a 100x100 assignment with the
+    # original 25 block ids succeeds -- the indices are in range -- and returns
+    # loads for entirely different districts.  A silent wrong answer here reads
+    # as "capacity fine" or "capacity violated" with equal confidence, so refuse
+    # instead: the caller must pass the geodata the design was built on
+    # (design.service_metadata["refined_geodata"] when present).
+    shape = np.shape(assignment)
+    if len(shape) != 2 or shape[0] != N:
+        raise ValueError(
+            f"assignment is {shape} but geodata has {N} blocks; the design and "
+            f"the geodata describe different block sets. Pass the geodata the "
+            f"design was solved on -- for a refined synthetic design that is "
+            f"design.service_metadata['refined_geodata'].")
+
     loads: Dict[str, float] = {}
     for i, root in enumerate(block_ids):
         if round(assignment[i, i]) != 1:

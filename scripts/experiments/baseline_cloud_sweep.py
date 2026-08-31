@@ -1113,7 +1113,15 @@ class _PartitionKSweep:
             n_total += 1
             combo_feasible = True
             if self.screen_capacity is not None:
-                chk = feasibility(d, geodata, prob_dict, Lambda,
+                # Screen on the geodata the design was SOLVED on.  The joint
+                # baselines refine a synthetic grid first, so their assignment
+                # is in the refined space; screening it against the original
+                # 25-block geodata indexed a 100x100 matrix with the wrong ids
+                # and silently scored different districts.
+                _meta = getattr(d, "service_metadata", None) or {}
+                _sg = _meta.get("refined_geodata", geodata)
+                _sp = _meta.get("refined_prob_dict", prob_dict)
+                chk = feasibility(d, _sg, _sp, Lambda,
                                   self.screen_capacity, self.screen_eps)
                 if chk.applicable and not chk.feasible:
                     n_screened += 1
