@@ -83,6 +83,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="results/baseline_clouds/cities_v3")
     ap.add_argument("--out-dir", default="results/figures")
+    ap.add_argument("--no-fleet-cost", action="store_true",
+                    help=("Plot travel only, dropping the fleet_cost_rate term. "
+                          "The fleet a method OWNS is not derived the same way "
+                          "across methods -- Joint and Spatial-only size it from "
+                          "the return-time constraint, while VCC, OD and "
+                          "Temporal-only take it from a grid or an LP cap -- so "
+                          "the fleet term can carry a method's provisioning "
+                          "convention as much as its cost. This view removes "
+                          "that term entirely."))
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
 
@@ -101,8 +110,10 @@ def main():
     # margins are computed in data units, which on a log axis leaves almost no
     # room at the low end -- Multi-FR sits at the far left of every panel and its
     # marker was being cut by the spine.
-    xs = [r["Provider cost"] for rows in data.values() for r in rows
-          if r["Provider cost"] > 0]
+    def xcost(r):
+        return r["Total travel"] if args.no_fleet_cost else r["Provider cost"]
+
+    xs = [xcost(r) for rows in data.values() for r in rows if xcost(r) > 0]
     xlo, xhi = min(xs) / 1.45, max(xs) * 1.35
 
     # Marker area scales with Lambda so the demand regime is readable without a
@@ -127,7 +138,8 @@ def main():
         ax.set_xlim(xlo, xhi)
         ax.get_xaxis().set_major_formatter(
             matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
-        ax.set_xticks([20, 50, 100, 200, 500, 1000])
+        ax.set_xticks([t for t in (5, 10, 20, 50, 100, 200, 500, 1000)
+                       if xlo <= t <= xhi])
         ax.grid(True, which="major", color=GRID, lw=0.6, zorder=0)
         ax.set_axisbelow(True)
         for side in ("top", "right"):
@@ -140,7 +152,7 @@ def main():
             if not pts:
                 continue
             fam, marker, _ = STYLE[name]
-            ax.scatter([r["Provider cost"] for r in pts],
+            ax.scatter([xcost(r) for r in pts],
                        [r["Wait (h)"] for r in pts],
                        s=[lam_size.get(r["Lambda"], 60) for r in pts],
                        marker=marker, c=FAMILY[fam],
@@ -150,9 +162,10 @@ def main():
         ax.set_title(title, fontsize=11, color=INK, loc="left", pad=6)
         ax.tick_params(colors=INK_MUTED, labelsize=9)
 
+    xlabel = ("provider cost  (travel only, log scale)" if args.no_fleet_cost
+              else "provider cost  (travel + fleet, log scale)")
     for ax in axes[1, :]:
-        ax.set_xlabel("provider cost  (travel + fleet, log scale)",
-                      fontsize=10, color=INK_MUTED)
+        ax.set_xlabel(xlabel, fontsize=10, color=INK_MUTED)
     for ax in axes[:, 0]:
         ax.set_ylabel("user wait  (hours)", fontsize=10, color=INK_MUTED)
 
@@ -168,13 +181,16 @@ def main():
     fig.suptitle("Where each service sits on the cost plane",
                  fontsize=13, color=INK, x=0.065, ha="left", y=0.985)
     fig.text(0.065, 0.945,
-             "Marker size grows with demand rate Λ ∈ {25, 50, 100}. "
+             ("Provider cost is vehicle-km per hour, with no charge for fleet size. "
+              if args.no_fleet_cost else "")
+             + "Marker size grows with demand rate Λ ∈ {25, 50, 100}. "
              "Each point is one design at one regime.",
              fontsize=9.5, color=INK_MUTED, ha="left")
     fig.tight_layout(rect=[0, 0.05, 1, 0.93])
 
+    stem = "frontier_cities_travel" if args.no_fleet_cost else "frontier_cities"
     for ext in ("pdf", "png"):
-        path = os.path.join(args.out_dir, f"frontier_cities.{ext}")
+        path = os.path.join(args.out_dir, f"{stem}.{ext}")
         fig.savefig(path, dpi=200, facecolor=SURFACE, bbox_inches="tight")
         print(f"wrote {path}")
     if drops:

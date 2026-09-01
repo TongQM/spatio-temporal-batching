@@ -35,12 +35,14 @@ OUT_ROOT="${OUT_ROOT:-results/baseline_clouds/cities_v3}"
 
 # VCC prunes its insertion search with `len(events) > vehicle_capacity`, so at
 # the shared capacity of 12 most of that pruning is gone and a cell runs 1-2.5 h.
-# The default 5x3 grid would then be 15 combos a cell, 9 cells a city. Cut the
-# GRID rather than the capacity -- the capacity is the fairness fix and the grid
-# is only cost. This is a deliberate reduction in coverage, so it is printed
-# rather than left for a reader to infer from the runtime.
-VCC_FLEET="${VCC_FLEET:-10 30}"
-VCC_WALK="${VCC_WALK:-0.1 0.5}"
+# Its own default grid is 5x3 = 15 combos a cell. Cutting it for runtime is
+# tempting and was a mistake: cut to [10,30], VCC chose 10 in all 36 cells
+# because 10 was the floor it was offered, and carried 40 of provider cost it had
+# no way to avoid. Every other method gets 25-30 combos a cell. The default here
+# is now the method's own, and the banner prints the real size -- a silent cut
+# reads as coverage.
+VCC_FLEET="${VCC_FLEET:-5 10 20 30 50}"
+VCC_WALK="${VCC_WALK:-0.1 0.3 0.5}"
 
 # One BLAS thread per process for the same reason gurobi.env pins Threads 1:
 # the parallelism here is across processes, and letting each grab the machine
@@ -52,7 +54,11 @@ export MKL_NUM_THREADS=1
 mkdir -p "$OUT_ROOT"
 echo "services:      $SERVICES_LIST"
 echo "regime grid:   Lambda in {$LAMBDAS} x wr in {$WRS}"
-echo "VCC grid:      fleet {$VCC_FLEET} x walk {$VCC_WALK}  (reduced from 5x3; see header)"
+VCC_N=$(( $(echo $VCC_FLEET | wc -w) * $(echo $VCC_WALK | wc -w) ))
+echo "VCC grid:      fleet {$VCC_FLEET} x walk {$VCC_WALK} = ${VCC_N} combos per cell"
+if [ "$VCC_N" -lt 15 ]; then
+  echo "               NOTE: below the 5x3 default of the method itself -- coverage is reduced."
+fi
 echo ""
 
 start_pair() {
