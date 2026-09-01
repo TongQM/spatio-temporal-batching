@@ -17,7 +17,15 @@ from lib.baselines.vcc import VCC, _Request, _overflow_request_metrics, _scenari
 
 
 class VCCTests(unittest.TestCase):
-    def test_overflow_request_waits_until_horizon(self):
+    def test_a_turned_away_request_walks_home_from_the_hub(self):
+        """No vehicle, no wait: the penalty is the walk, set by geography.
+
+        The old rule charged `planning_horizon_h - release_h` plus a dedicated
+        round trip. The horizon is a solver device -- the size of the offline
+        batch, fleet * capacity / Lambda -- not a service epoch, and tying the
+        penalty to it made VCC's reported wait FALL as demand rose, purely
+        because the horizon shrank.
+        """
         req = _Request(
             req_id=0,
             dest_block="B1",
@@ -31,15 +39,24 @@ class VCCTests(unittest.TestCase):
         metrics = _overflow_request_metrics(
             req=req,
             start_pos=np.array([0.0, 0.0], dtype=float),
-            planning_horizon_h=1.0,
+            walk_speed_kmh=5.0,
         )
 
-        self.assertAlmostEqual(metrics["travel_km"], 2.0, places=6)
-        self.assertAlmostEqual(metrics["wait_h"], 0.75, places=6)
-        self.assertAlmostEqual(metrics["drop_walk_h"], 0.0, places=6)
-        self.assertAlmostEqual(metrics["invehicle_h"], 1.0 / 30.0, places=6)
+        # 1 km from the hub on foot at 5 km/h, and nothing else.
+        self.assertAlmostEqual(metrics["drop_walk_h"], 0.2, places=6)
+        self.assertAlmostEqual(metrics["wait_h"], 0.0, places=6)
+        self.assertAlmostEqual(metrics["invehicle_h"], 0.0, places=6)
+        self.assertAlmostEqual(metrics["travel_km"], 0.0, places=6)
 
-    def test_scenario_metrics_include_overflow_wait(self):
+    def test_the_walk_penalty_does_not_depend_on_the_planning_horizon(self):
+        """The whole point of the change: geography, not batch size."""
+        import inspect
+        sig = inspect.signature(_overflow_request_metrics)
+        self.assertNotIn("planning_horizon_h", sig.parameters,
+                         "the overflow penalty must not be a function of the "
+                         "solver's batch length")
+
+    def test_scenario_metrics_charge_the_walk_home(self):
         req = _Request(
             req_id=0,
             dest_block="B1",
@@ -56,12 +73,13 @@ class VCCTests(unittest.TestCase):
             requests=[req],
             start_pos=np.array([0.0, 0.0], dtype=float),
             planning_horizon_h=1.0,
+            walk_speed_kmh=5.0,
         )
 
-        self.assertAlmostEqual(stats["wait_h"], 0.6, places=6)
-        self.assertAlmostEqual(stats["walk_h"], 0.0, places=6)
-        self.assertAlmostEqual(stats["invehicle_h"], 1.0 / 30.0, places=6)
-        self.assertAlmostEqual(stats["travel_km"], 2.0, places=6)
+        self.assertAlmostEqual(stats["walk_h"], 0.2, places=6)
+        self.assertAlmostEqual(stats["wait_h"], 0.0, places=6)
+        self.assertAlmostEqual(stats["invehicle_h"], 0.0, places=6)
+        self.assertAlmostEqual(stats["travel_km"], 0.0, places=6)
 
     def test_custom_simulate_uses_raw_fleet_for_cost_and_amortized_for_metric(self):
         design = ServiceDesign(

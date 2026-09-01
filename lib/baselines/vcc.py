@@ -237,23 +237,32 @@ def _insert_request_events(events: Sequence[_Event], req_id: int) -> List[List[_
 def _overflow_request_metrics(
     req: _Request,
     start_pos: np.ndarray,
-    planning_horizon_h: float,
+    walk_speed_kmh: float,
 ) -> Dict[str, float]:
-    """Overflow direct trip used when the coordinated fleet cannot serve a request.
+    """A request the coordinated fleet turns away: the user walks from the hub.
 
-    Requests rejected by the coordinated insertion heuristic are treated as an
-    explicit overflow service dispatched at the end of the offline batch. This
-    preserves service completion while making overload visible in the reported
-    wait metric instead of silently assigning zero-wait direct service.
+    Rejected requests used to be charged a wait of ``planning_horizon_h -
+    release_h`` -- held until the end of the offline batch -- plus a dedicated
+    round trip by an overflow vehicle. Both are wrong. The planning horizon is a
+    SOLVER device, the size of the batch we happen to solve offline
+    (fleet * capacity / Lambda), not a service epoch any user experiences; VCC
+    departs a route when its riders have arrived, not on a clock. Tying the
+    penalty to it made the reported wait a function of a solver parameter, and
+    it showed: the wait FELL as demand rose (0.914 h at Lambda=25 down to 0.113 h
+    at Lambda=100) purely because the horizon shrank.  The horizon is therefore
+    no longer an argument here.
+
+    A turned-away user instead sets off on foot from the hub the moment the
+    service declines them, so the penalty is the walk home -- a property of the
+    geography, not of the batch size. No vehicle is dispatched, so no provider
+    travel is charged either.
     """
-    deadhead_out = float(np.linalg.norm(req.dest_pos - start_pos))
-    deadhead_back = deadhead_out
-    overflow_wait_h = max(0.0, planning_horizon_h - req.release_h)
+    walk_km = float(np.linalg.norm(req.dest_pos - start_pos))
     return {
-        "travel_km": deadhead_out + deadhead_back,
-        "wait_h": overflow_wait_h,
-        "drop_walk_h": 0.0,
-        "invehicle_h": req.direct_time_h,
+        "travel_km": 0.0,
+        "wait_h": 0.0,
+        "drop_walk_h": walk_km / max(walk_speed_kmh, 1e-9),
+        "invehicle_h": 0.0,
     }
 
 
@@ -329,7 +338,7 @@ def _choose_best_insertion(
                     )
                     for req in rejected
                     for overflow in [
-                        _overflow_request_metrics(req, start_pos, planning_horizon_h or 0.0)
+                        _overflow_request_metrics(req, start_pos, walk_speed_kmh)
                     ]
                 )
                 score = (served, -total_obj)
@@ -445,6 +454,7 @@ def _scenario_metrics(
     requests: Sequence[_Request],
     start_pos: np.ndarray,
     planning_horizon_h: float,
+    walk_speed_kmh: float,
 ) -> Dict[str, float]:
     """Aggregate one scenario into shared evaluation metrics."""
     n_requests = len(requests)
@@ -470,7 +480,7 @@ def _scenario_metrics(
             total_invehicle += route.invehicle_h.get(req_id, 0.0)
 
     for req in rejected:
-        overflow = _overflow_request_metrics(req, start_pos, planning_horizon_h)
+        overflow = _overflow_request_metrics(req, start_pos, walk_speed_kmh)
         total_travel_km += overflow["travel_km"]
         total_wait += overflow["wait_h"]
         total_walk += overflow["drop_walk_h"]
@@ -484,7 +494,7 @@ def _scenario_metrics(
     for req_id, req in req_by_id.items():
         if req_id in accounted:
             continue
-        overflow = _overflow_request_metrics(req, start_pos, planning_horizon_h)
+        overflow = _overflow_request_metrics(req, start_pos, walk_speed_kmh)
         total_travel_km += overflow["travel_km"]
         total_wait += overflow["wait_h"]
         total_walk += overflow["drop_walk_h"]
@@ -638,7 +648,8 @@ class VCC(BaselineMethod):
             exact_limit=int(meta["max_exact_requests"]),
             planning_horizon_h=horizon_h,
         )
-        return _scenario_metrics(routes, rejected, requests, start_pos, horizon_h)
+        return _scenario_metrics(routes, rejected, requests, start_pos, horizon_h,
+                                 float(meta["walk_speed_kmh"]))
 
     def _simulate_one_config(
         self,
