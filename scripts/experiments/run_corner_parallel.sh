@@ -33,8 +33,12 @@ LAMBDAS="${LAMBDAS:-25 50 100}"
 WRS="${WRS:-1 3 10}"
 OUT_ROOT="${OUT_ROOT:-results/baseline_clouds/cities_v3}"
 
-# VCC prunes its insertion search with `len(events) > vehicle_capacity`, so at
-# the shared capacity of 12 most of that pruning is gone and a cell runs 1-2.5 h.
+# VCC runs at its OWN vehicle capacity (3, the pooled car of Zhang et al.), not
+# the shared van capacity of 12. --vehicle_capacity exists to constrain services
+# with no capacity concept of their own; VCC models capacity explicitly as route
+# feasibility, so imposing 12 swapped its vehicle rather than adding a missing
+# constraint -- and incidentally made cells 1-2.5 h, because the feasibility
+# check that ends most candidate insertions cheaply stopped firing.
 # Its own default grid is 5x3 = 15 combos a cell. Cutting it for runtime is
 # tempting and was a mistake: cut to [10,30], VCC chose 10 in all 36 cells
 # because 10 was the floor it was offered, and carried 40 of provider cost it had

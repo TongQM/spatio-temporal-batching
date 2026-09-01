@@ -519,6 +519,24 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--vcc_capacity",
+        type=int,
+        default=3,
+        help=(
+            "Seats per vehicle for VCC only. --vehicle_capacity exists to "
+            "constrain services that have NO capacity concept: Carlsson's "
+            "method says nothing about how many fit in a van, so at Lambda=300 "
+            "its T=0.5 h implied 50 users in one dispatch, and pinning 12 there "
+            "enforces a constraint it ignored. VCC is different. It models "
+            "capacity explicitly as route feasibility, and its 3 is the vehicle "
+            "the paper is about -- Zhang et al. open on Uber Express Pool and "
+            "Lyft Shared Saver, pooled cars rather than vans. Forcing 12 on it "
+            "does not add a missing constraint, it swaps the vehicle. Fully "
+            "on-demand is already effectively 1 (one vehicle per user), so the "
+            "comparison spans three vehicle types by design, not by drift."
+        ),
+    )
+    parser.add_argument(
         "--capacity_eps",
         type=float,
         default=0.05,
@@ -1517,7 +1535,8 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             "make_method": lambda s: VCC(
                 fleet_size_grid=[int(f) for f in args.vcc_fleet_grid],
                 max_walk_grid=list(args.vcc_walk_grid),
-                vehicle_capacity=int(args.vehicle_capacity),
+                # Its own vehicle, not the shared van. See --vcc_capacity.
+                vehicle_capacity=int(args.vcc_capacity),
             ),
         },
         "od": {
@@ -1713,6 +1732,7 @@ def main() -> None:
         "horizon_h": float(args.horizon_h),
         "crn_seed": int(args.crn_seed),
         "vehicle_capacity": float(args.vehicle_capacity),
+        "vcc_capacity": int(args.vcc_capacity),
         "capacity_eps": float(args.capacity_eps),
         "epsilon": args.epsilon,
         "use_odd": args.use_odd,
