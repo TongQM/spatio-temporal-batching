@@ -1440,7 +1440,15 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 TemporalOnly,
                 k_grid=[int(args.districts)],  # Temporal-only ignores K, pass once
                 ctor_grid={
-                    "T_fixed": [0.15, 0.5],
+                    # Both of Temporal-only's design parameters are exogenous in
+                    # Liu and Luo -- the dispatch interval AND the shift schedule
+                    # -- so both are swept, on the same grid Spatial-only gets.
+                    # Two interval values against Spatial-only's six was the same
+                    # search-budget asymmetry that made Joint look bad on Chicago
+                    # and pinned VCC to ten vehicles: it withheld the short 0.1
+                    # the aggregate rule wants at Lambda=100 and the long 0.8/1.0
+                    # it wants at low wr.
+                    "T_fixed": [0.1, 0.2, 0.3, 0.5, 0.8, 1.0],
                     # Kbar, the shift schedule, swept rather than derived. The
                     # APT LP prices delivery time only, so left to choose it the
                     # LP takes the largest option available and Temporal-only
