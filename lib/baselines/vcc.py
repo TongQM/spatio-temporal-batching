@@ -1,6 +1,32 @@
 """
 Depot-origin offline VCC baseline for last-mile service.
 
+SOURCE AND FIDELITY
+-------------------
+Adapted from Zhang, Jacquillat, Wang and Wang, "Routing Optimization with
+Vehicle-Customer Coordination", Management Science 69(11):6876-6897, 2023
+(bib key `zhang2023routing`).  In that paper vehicles choose WHERE to meet
+customers rather than stopping at fixed points, and its online variant
+(O-DAR-VCC, Section 6.1) batches on a 10-SECOND window, re-optimising service to
+new and backlogged customers at every epoch.  Its headline finding is that the
+gains come from jointly re-optimising upstream operations -- which customers to
+serve, in which sequence, with which vehicle -- and not from adjusting stopping
+locations downstream.
+
+What is implemented here is ADAPTED, not faithful, and the differences all run
+one way:
+  - one OFFLINE batch over a horizon of fleet * capacity / Lambda (hours), not
+    rolling 10-second epochs;
+  - no backlog: a request is accepted or rejected once, where the paper
+    re-optimises backlogged customers at every epoch;
+  - greedy insertion, not the coordinate-descent MSO-VCC or the subpath-based
+    set-partitioning DAR-VCC the paper develops.
+Rejection itself IS faithful -- the paper's online policy rejects customers, who
+"leave the system" -- but a rejection RATE arising from one multi-hour greedy
+batch is an artefact of this adaptation, not a property of the method.  Do not
+read results from this module as evidence about what vehicle-customer
+coordination is worth.
+
 This baseline models a non-partition, offline vehicle-customer coordination
 service where:
   - all passengers originate at the depot
