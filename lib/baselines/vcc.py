@@ -43,6 +43,7 @@ It remains adapted to this repository's comparison framework:
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -147,20 +148,30 @@ def _best_stop_on_circle(
     simpler to keep correct.  The objective is unimodal on each side of the
     circle, so a coarse scan brackets the minimum and golden section closes it.
     """
+    # Scalar arithmetic, not numpy calls. This runs millions of times inside the
+    # trip enumeration, and on two-element vectors np.linalg.norm costs far more
+    # in call overhead than the arithmetic it performs: profiled, it was 93% of
+    # the whole set-partitioning path.
+    cx, cy = float(centre[0]), float(centre[1])
+    px, py = float(prev[0]), float(prev[1])
+    nx, ny = float(nxt[0]), float(nxt[1])
+
     def cost(theta: float) -> float:
-        m = centre + radius * np.array([np.cos(theta), np.sin(theta)])
-        return float(np.linalg.norm(m - prev) + np.linalg.norm(m - nxt))
+        mx = cx + radius * math.cos(theta)
+        my = cy + radius * math.sin(theta)
+        return math.hypot(mx - px, my - py) + math.hypot(mx - nx, my - ny)
 
     n_scan = 48
-    thetas = [2.0 * np.pi * i / n_scan for i in range(n_scan)]
-    costs = [cost(t) for t in thetas]
+    step = 2.0 * math.pi / n_scan
+    scan = np.arange(n_scan) * step
+    mxs = cx + radius * np.cos(scan)
+    mys = cy + radius * np.sin(scan)
+    costs = (np.hypot(mxs - px, mys - py) + np.hypot(mxs - nx, mys - ny))
     i_best = int(np.argmin(costs))
-    lo = thetas[(i_best - 1) % n_scan]
-    hi = thetas[(i_best + 1) % n_scan]
-    if hi < lo:
-        hi += 2.0 * np.pi
+    lo = (i_best - 1) * step
+    hi = (i_best + 1) * step
 
-    inv_phi = (np.sqrt(5.0) - 1.0) / 2.0
+    inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
     a, b = lo, hi
     c, d = b - inv_phi * (b - a), a + inv_phi * (b - a)
     fc, fd = cost(c), cost(d)
@@ -176,7 +187,7 @@ def _best_stop_on_circle(
         if b - a < 1e-12:
             break
     theta = 0.5 * (a + b)
-    return centre + radius * np.array([np.cos(theta), np.sin(theta)])
+    return np.array([cx + radius * math.cos(theta), cy + radius * math.sin(theta)])
 
 
 def _optimize_stop_on_segment(
@@ -375,6 +386,194 @@ def _overflow_request_metrics(
     }
 
 
+# Printed once per process: the enumeration bound is a coverage statement, and a
+# line per scenario would bury it.
+_NEIGHBOUR_NOTICE: List[int] = []
+
+
+def _enumerate_trips(
+    requests: Sequence[_Request],
+    start_pos: np.ndarray,
+    request_map: Dict[int, _Request],
+    vehicle_capacity: int,
+    max_walk_km: float,
+    walk_speed_kmh: float,
+    vehicle_speed_kmh: float,
+    wr: float,
+    planning_horizon_h: Optional[float],
+    neighbours: int,
+    trip_budget: int,
+) -> Tuple[List[_RouteEval], int, int]:
+    """Candidate trips: every feasible ordering of a small set of riders.
+
+    Zhang et al. generate the arcs of their time-space network with a
+    label-setting dynamic program that extends subpaths and prunes infeasible
+    and dominated ones (Section 5.2), embedding MSO-VCC to place the stops.  A
+    vehicle here leaves the hub empty and is empty again on return, so a subpath
+    IS a whole trip and the generation reduces to enumerating which riders share
+    one, in which order.
+
+    Enumeration is exhaustive within a spatial restriction: a trip may only
+    combine a rider with its `neighbours` nearest fellow riders.  Without it the
+    count is sum over k <= Q of C(n, k), which at 150 riders in a batch is over
+    half a million before a single stop is placed.  The restriction is a
+    coverage bound, so the caller is told how many trips it produced; a rider
+    whose companions all lie far away still gets its singleton trip, so nobody is
+    dropped by it.
+    """
+    n = len(requests)
+    trips: List[_RouteEval] = []
+
+    def evaluate(order: Sequence[_Request]) -> Optional[_RouteEval]:
+        return _evaluate_route(
+            [_Event(req_id=r.req_id) for r in order],
+            request_map, start_pos, vehicle_capacity, max_walk_km,
+            walk_speed_kmh, vehicle_speed_kmh, wr, planning_horizon_h,
+        )
+
+    for r in requests:
+        ev = evaluate([r])
+        if ev is not None:
+            trips.append(ev)
+
+    if vehicle_capacity < 2 or n < 2:
+        return trips, n, neighbours
+
+    # Keep the enumeration inside a budget by shrinking the neighbourhood, not
+    # by truncating the trip list: a truncated list would silently withhold whole
+    # riders from the model, whereas a smaller neighbourhood only limits WHO may
+    # share a vehicle with whom.  Every rider keeps its singleton trip either
+    # way, so nobody becomes unservable.  A batch is fleet * capacity riders, so
+    # at fleet 50 this is 150 riders and the unrestricted count -- sum over
+    # k <= Q of C(n, k) -- is above half a million.
+    per_rider = max(1, trip_budget // max(n, 1))
+    while neighbours > 2 and (neighbours + neighbours * (neighbours - 1) // 2) > per_rider:
+        neighbours -= 1
+
+    dest = np.array([r.dest_pos for r in requests], dtype=float)
+    d2 = ((dest[:, None, :] - dest[None, :, :]) ** 2).sum(axis=2)
+    near = np.argsort(d2, axis=1)
+
+    import itertools
+    seen: set = set()
+    for i in range(n):
+        pool = [j for j in near[i][1:neighbours + 1] if j != i]
+        for size in range(2, min(vehicle_capacity, len(pool) + 1) + 1):
+            for combo in itertools.combinations(pool, size - 1):
+                idx = tuple(sorted((i,) + combo))
+                if idx in seen:
+                    continue
+                seen.add(idx)
+                group = [requests[k] for k in idx]
+                # Every visit order: a trip's cost depends on the sequence, and
+                # with Q small the orderings are few.
+                best = None
+                for perm in itertools.permutations(group):
+                    ev = evaluate(perm)
+                    if ev is not None and (best is None or ev.objective < best.objective):
+                        best = ev
+                if best is not None:
+                    trips.append(best)
+    return trips, len(seen) + n, neighbours
+
+
+def _select_trips_set_packing(
+    trips: Sequence[_RouteEval],
+    requests: Sequence[_Request],
+    fleet_size: int,
+    walk_speed_kmh: float,
+    start_pos: np.ndarray,
+    wr: float,
+) -> Optional[Tuple[List[_RouteEval], List[_Request]]]:
+    """Choose trips by Zhang et al.'s model (34)-(38); None if Gurobi is absent.
+
+    Their formulation maximises profit over time-space arcs subject to flow
+    balance, a packing constraint serving each customer at most once, and a
+    fleet budget.  A vehicle here starts empty at the hub and returns empty, so
+    every arc runs from the origin node to the destination node and flow balance
+    collapses to "use at most |V| of them" -- what remains is the packing
+    constraint and the budget, over whole trips.
+
+    Their objective is profit: a fare per served customer, less a cost per unit
+    of vehicle time, with serving OPTIONAL.  That option belongs to a platform
+    deciding which requests to accept.  There are no fares here and every other
+    method in the comparison must serve the demand it is given, so leaving the
+    choice open is not a fair adaptation: priced in this harness's units at
+    wr = 1, a rider-hour is worth one kilometre of driving, an eight-kilometre
+    trip saving four rider-hours is a loss, and a profit-maximising VCC serves
+    NOBODY.  That is a correct answer to their objective and a useless one here.
+
+    So serving is required where the fleet can reach: rejection carries a
+    penalty large enough to dominate any routing saving, which makes the model
+    serve as many riders as the budget allows and only then minimise cost.
+    Rejection therefore happens for the reason their online policy rejects --
+    no vehicle can take the rider -- rather than for want of a fare.
+
+    A trip costs its vehicle travel plus wr times the time it imposes on its
+    riders; a rejected rider costs wr times the walk home, which is what this
+    service leaves them to do.
+    """
+    try:
+        import gurobipy as gp
+        from gurobipy import GRB
+    except ImportError:
+        return None
+    if not trips:
+        return [], list(requests)
+
+    def walk_home_h(req: _Request) -> float:
+        return float(np.linalg.norm(req.dest_pos - start_pos)) / max(walk_speed_kmh, 1e-9)
+
+    trip_cost = []
+    for t in trips:
+        rider_time = sum(
+            t.depot_wait_h.get(r.req_id, 0.0)
+            + t.invehicle_h.get(r.req_id, 0.0)
+            + t.drop_walk_h.get(r.req_id, 0.0)
+            for r in requests if r.req_id in t.depot_wait_h
+        )
+        trip_cost.append(t.total_distance_km + wr * rider_time)
+
+    # Big enough that no routing saving can pay for abandoning a rider: one
+    # rejection must cost more than the most expensive trip in the pool.
+    reject_penalty = 10.0 * (max(trip_cost) if trip_cost else 1.0) + 1.0
+
+    try:
+        model = gp.Model("dar_vcc_set_packing")
+        model.setParam("OutputFlag", 0)
+        model.setParam("TimeLimit", 30.0)
+        z = model.addVars(len(trips), vtype=GRB.BINARY, name="z")
+        by_req: Dict[int, List[int]] = {}
+        for u, t in enumerate(trips):
+            for rid in t.depot_wait_h:
+                by_req.setdefault(rid, []).append(u)
+        # (36) as a partition rather than a packing: every rider is either on
+        # exactly one trip or explicitly rejected.
+        y = model.addVars([r.req_id for r in requests], vtype=GRB.BINARY, name="reject")
+        for r in requests:
+            us = by_req.get(r.req_id, [])
+            model.addConstr(gp.quicksum(z[u] for u in us) + y[r.req_id] == 1)
+        # (37): the fleet budget, after flow balance collapses.
+        model.addConstr(gp.quicksum(z[u] for u in range(len(trips))) <= int(fleet_size))
+        # (34), as a cost: vehicle travel plus rider time, plus the penalty for
+        # anyone left to walk.
+        model.setObjective(
+            gp.quicksum(trip_cost[u] * z[u] for u in range(len(trips)))
+            + gp.quicksum((reject_penalty + wr * walk_home_h(r)) * y[r.req_id]
+                          for r in requests),
+            GRB.MINIMIZE)
+        model.optimize()
+        if model.SolCount == 0:
+            return None
+    except gp.GurobiError:
+        return None
+
+    chosen = [trips[u] for u in range(len(trips)) if z[u].X > 0.5]
+    served_ids = {rid for t in chosen for rid in t.depot_wait_h}
+    rejected = [r for r in requests if r.req_id not in served_ids]
+    return chosen, rejected
+
+
 def _choose_best_insertion(
     requests: Sequence[_Request],
     fleet_size: int,
@@ -386,14 +585,40 @@ def _choose_best_insertion(
     wr: float,
     exact_limit: int,
     planning_horizon_h: Optional[float],
+    trip_neighbours: int = 8,
+    trip_budget: int = 4000,
+    use_set_packing: bool = True,
 ) -> Tuple[List[_RouteEval], List[_Request]]:
     """
     Solve one offline batch.
 
-    For small batches, do an exhaustive insertion search over request order.
-    For larger batches, use best-feasible insertion in release-time order.
+    Preferred path is Zhang et al.'s own model: enumerate candidate trips, then
+    choose among them by the set-packing formulation (34)-(38).  Greedy
+    best-feasible insertion is the FALLBACK, used only when Gurobi is absent or
+    the solver returns nothing -- it is not in their paper, and it commits to a
+    rider's assignment the moment that rider is considered, which is the
+    behaviour their formulation exists to avoid.
     """
     request_map = {req.req_id: req for req in requests}
+
+    if use_set_packing and requests:
+        trips, n_considered, used_neighbours = _enumerate_trips(
+            requests, start_pos, request_map, vehicle_capacity, max_walk_km,
+            walk_speed_kmh, vehicle_speed_kmh, wr, planning_horizon_h,
+            trip_neighbours, trip_budget,
+        )
+        if used_neighbours < trip_neighbours and not _NEIGHBOUR_NOTICE:
+            _NEIGHBOUR_NOTICE.append(1)
+            print(f"      [vcc] {len(requests)} riders a batch: trip enumeration "
+                  f"restricted to the {used_neighbours} nearest companions "
+                  f"(asked for {trip_neighbours}) to stay inside "
+                  f"{trip_budget} trips")
+        picked = _select_trips_set_packing(
+            trips, requests, fleet_size, walk_speed_kmh, start_pos, wr,
+        )
+        if picked is not None:
+            return picked
+
     ordered = sorted(requests, key=lambda r: (r.release_h, r.req_id))
     empty_eval = _evaluate_route(
         [],
