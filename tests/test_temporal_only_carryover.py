@@ -30,7 +30,7 @@ def check(name, fn):
         print(f"  ERROR {name}: {type(e).__name__}: {e}"); _fail.append(name)
 
 
-def _case(max_fleet, Lambda):
+def _case(max_fleet, Lambda, fleet_size=None):
     from scripts.experiments.baseline_comparison import make_toy_geodata
     from lib.baselines.temporal_only import TemporalOnly
     geo = make_toy_geodata(5)
@@ -38,6 +38,7 @@ def _case(max_fleet, Lambda):
     prob = {b: 1.0 / len(ids) for b in ids}
     geo.chance_eps, geo.vehicle_capacity = 0.05, 12.0
     m = TemporalOnly(T_fixed=0.25, capacity=12, max_fleet=max_fleet,
+                     fleet_size=fleet_size,
                      n_eval_scenarios=120, eval_periods=12)
     d = m.design(geo, prob, {}, lambda w: 0.0, 3, Lambda=Lambda, wr=1.0, wv=1.0)
     return m.custom_simulate(d, geo, prob, {}, lambda w: 0.0, Lambda, 1.0, 1.0)
@@ -50,7 +51,11 @@ def test_a_starved_fleet_makes_orders_wait():
     fleet still reports exactly T/2, the availability profile is not being
     carried and the drivers are being reused for free.
     """
-    r = _case(max_fleet=6, Lambda=100.0)
+    # Kbar is pinned rather than capped. max_fleet is only an upper bound on the
+    # candidate menu, and once the APT LP stopped deriving an inflated fleet
+    # (K * ceil(longest tour / T)) a cap of 6 no longer starved anything -- the
+    # test would have quietly stopped testing what it names.
+    r = _case(max_fleet=100, Lambda=100.0, fleet_size=2)
     half = r.avg_dispatch_interval / 2.0
     assert r.avg_wait_time > half * 1.2, (
         f"starved fleet waited {r.avg_wait_time:.4f} h against T/2={half:.4f}; "
@@ -63,7 +68,7 @@ def test_an_ample_fleet_does_not_queue():
     Without this, a carryover that always inflated the wait would pass the test
     above while being wrong.
     """
-    r = _case(max_fleet=100, Lambda=25.0)
+    r = _case(max_fleet=100, Lambda=25.0, fleet_size=40)
     half = r.avg_dispatch_interval / 2.0
     assert abs(r.avg_wait_time - half) < 0.02 * max(half, 1e-9), (
         f"ample fleet waited {r.avg_wait_time:.4f} h, expected about T/2={half:.4f}")

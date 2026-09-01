@@ -1441,7 +1441,15 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 k_grid=[int(args.districts)],  # Temporal-only ignores K, pass once
                 ctor_grid={
                     "T_fixed": [0.15, 0.5],
-                    "max_fleet": [30, 100],
+                    # Kbar, the shift schedule, swept rather than derived. The
+                    # APT LP prices delivery time only, so left to choose it the
+                    # LP takes the largest option available and Temporal-only
+                    # ends up owning 15 vehicles to do 3 vehicles' work. Liu and
+                    # Luo take Kbar as given and study different fleet sizes;
+                    # sweeping it here puts the choice under the same
+                    # aggregate-cost rule that picks every other method's
+                    # hyperparameters, and that rule prices the fleet.
+                    "fleet_size": [3, 5, 8, 12, 20],
                 },
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
                 # TemporalOnly's own argument is `capacity`, not

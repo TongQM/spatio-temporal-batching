@@ -577,6 +577,7 @@ class TemporalOnly(BaselineMethod):
         T_fixed: float = 0.25,
         n_mc: int = 30,
         max_fleet: int = 200,
+        fleet_size: Optional[int] = None,
         horizon: int = 40,
         capacity: int = 20,
         benders_iters: int = 2,
@@ -593,6 +594,16 @@ class TemporalOnly(BaselineMethod):
         self.T_fixed = T_fixed
         self.n_mc = n_mc
         self.max_fleet = max_fleet
+        # Kbar, the driver shift schedule. Liu and Luo take it as GIVEN and
+        # study different fleet sizes; the APT LP's objective is delivery cost
+        # alone (sum of H_s(k) y[m,k], no fleet term), so asking that LP to pick
+        # Kbar makes it pick the largest option on the menu -- more drivers can
+        # only lower delivery cost. That is how Temporal-only came to own 15
+        # vehicles at Lambda=100 while doing 3 vehicles' worth of driving.
+        # Setting this pins Kbar so the caller can sweep it, which is both what
+        # the paper does and how every other method's hyperparameters are chosen
+        # here: by the harness's aggregate cost, which prices the fleet.
+        self.fleet_size = None if fleet_size is None else int(fleet_size)
         self.horizon = horizon
         self.capacity = capacity
         self.benders_iters = benders_iters
@@ -635,6 +646,7 @@ class TemporalOnly(BaselineMethod):
         arrival_sums: list = []
         total_kms: list = []
         max_tour_hs: list = []
+        occupancy: list = []
         n_served_list: list = []
 
         for _ in range(n_samples):
@@ -647,6 +659,7 @@ class TemporalOnly(BaselineMethod):
                 arrival_sums.append(0.0)
                 total_kms.append(0.0)
                 max_tour_hs.append(0.0)
+                occupancy.append(0)
                 n_served_list.append(0)
                 continue
 
@@ -675,6 +688,17 @@ class TemporalOnly(BaselineMethod):
             total_kms.append(total_km)
             max_h = max((pv / speed for pv in per_veh), default=0.0)
             max_tour_hs.append(max_h)
+            # Driver-periods occupied by THIS wave, counted per driver.
+            # Constraint (10) of the paper bounds the en route drivers
+            # omega^{n'}_m(K_m) -- "the number of en route drivers in period n'
+            # out of the K_m drivers dispatched in period m" -- and drivers are
+            # indexed individually (k = 1..Kbar), each freed when its own tour
+            # ends.  Summing ceil(tour_k / T) over the wave's drivers is that
+            # count; in steady state, with one wave leaving per period, it is
+            # also the number of drivers simultaneously occupied, i.e. the fleet
+            # the schedule needs.
+            occupancy.append(sum(
+                max(1, int(math.ceil((pv / speed) / T))) for pv in per_veh))
             arrival_sums.append(sum_arrival)
             n_served_list.append(n_served)
 
@@ -682,6 +706,7 @@ class TemporalOnly(BaselineMethod):
             "arrival_sums": arrival_sums,
             "total_kms": total_kms,
             "max_tour_hs": max_tour_hs,
+            "occupancy": occupancy,
             "n_served": n_served_list,
         }
 
@@ -697,7 +722,15 @@ class TemporalOnly(BaselineMethod):
         E_n = float(np.mean(n_served))
         E_total_km = float(np.mean(total_kms))
         E_max_h = float(np.mean(max_tour_hs))
+        # D is retained for reporting only.  It used to size the fleet as K * D,
+        # which charges the LONGEST tour's overrun to every driver in the wave:
+        # at K=12 with T=0.15 h the longest tour was 0.196 h, a 2.8-minute
+        # overhang, and the ceiling turned that into a whole extra period for all
+        # twelve drivers -- fleet 24 where 9.3 vehicles' worth of driving was
+        # being done.  M_occ below counts each driver by its own tour instead.
         D_K = max(1, int(math.ceil(E_max_h / T))) if E_max_h > 0 else 1
+        occ = samples.get("occupancy") or []
+        M_occ = int(math.ceil(float(np.mean(occ)))) if occ else 0
 
         # Paper objective: total delivery time = wait + in-vehicle
         H_s = E_n * T / 2.0 + E_arrival
@@ -711,6 +744,7 @@ class TemporalOnly(BaselineMethod):
             "total_km": E_total_km,
             "max_tour_h": E_max_h,
             "D": D_K,
+            "M_occ": M_occ,
             "n_samples": len(arrival_sums),
         }
 
@@ -848,7 +882,8 @@ class TemporalOnly(BaselineMethod):
         for K in range(0, K_min_feasible):
             cost_table[K] = {
                 "H_s": 1e6, "arrival_sum": 0.0, "avg_inveh_h": 0.0,
-                "total_km": 0.0, "max_tour_h": 0.0, "D": 0, "n_samples": 0,
+                "total_km": 0.0, "max_tour_h": 0.0, "D": 0, "M_occ": 0,
+                "n_samples": 0,
             }
         all_samples: Dict[int, Dict[str, list]] = {}
         for K in range(K_min_feasible, K_max + 1):
@@ -863,7 +898,8 @@ class TemporalOnly(BaselineMethod):
         # ---- Layer 1: APT fleet optimisation ----
         candidate_fleets = set()
         for K in range(K_min_feasible, K_max + 1):
-            M_needed = K * cost_table[K]["D"]
+            # Per-driver occupancy, not K * ceil(max_tour / T).  See _aggregate_Hs.
+            M_needed = cost_table[K].get("M_occ") or (K * cost_table[K]["D"])
             candidate_fleets.add(M_needed)
             candidate_fleets.add(M_needed + K)
         candidate_fleets = sorted(
@@ -873,6 +909,10 @@ class TemporalOnly(BaselineMethod):
 
         print(f"    Running APT LP for fleet optimisation "
               f"({len(candidate_fleets)} candidates) ...", flush=True)
+
+        if self.fleet_size is not None:
+            candidate_fleets = [int(self.fleet_size)]
+            print(f"    Kbar pinned to {self.fleet_size} (swept by the caller)")
 
         best_M = candidate_fleets[0]
         best_cost = float("inf")
