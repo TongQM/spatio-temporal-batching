@@ -99,29 +99,112 @@ def _project_to_ball(point: np.ndarray, center: np.ndarray, radius: float) -> np
     return center + radius * diff / dist
 
 
+def _segment_meets_ball(
+    prev: np.ndarray,
+    nxt: np.ndarray,
+    centre: np.ndarray,
+    radius: float,
+) -> Optional[np.ndarray]:
+    """Point of segment [prev, nxt] inside ball(centre, radius), or None.
+
+    Lemma 2 of Zhang et al.: a straight-path solution exists -- the vehicle
+    makes no detour at all -- exactly when a feasible stop lies on the segment
+    between where the vehicle comes from and where it goes next.  When several
+    do, they all cost the vehicle the same, so return the one nearest the
+    customer's own location, which minimises the walk at no cost to the route.
+    """
+    seg = nxt - prev
+    seg_len_sq = float(np.dot(seg, seg))
+    if seg_len_sq < 1e-18:
+        return prev.copy() if float(np.linalg.norm(prev - centre)) <= radius else None
+    t = float(np.dot(centre - prev, seg)) / seg_len_sq
+    t = max(0.0, min(1.0, t))
+    closest = prev + t * seg
+    return closest if float(np.linalg.norm(closest - centre)) <= radius else None
+
+
+def _best_stop_on_circle(
+    prev: np.ndarray,
+    nxt: np.ndarray,
+    centre: np.ndarray,
+    radius: float,
+) -> np.ndarray:
+    """Minimise ||M-prev|| + ||M-nxt|| over the circle ||M-centre|| = radius.
+
+    Lemma 3 of Zhang et al.: when no straight path exists the vehicle detours,
+    and at the optimum the customer walks exactly the maximum distance -- the
+    stop is ON the walking circle, not merely inside the disk.  (Their other
+    binding case, the customer and vehicle arriving together, is a PICKUP
+    constraint: the rider must reach the stop before the vehicle does.  Here
+    every rider boards at the hub and walks after being set down, so that
+    constraint is absent and the walking circle is the only boundary.)
+
+    Solved numerically rather than by their closed form.  Section 3.2 solves the
+    single-stop problem in closed form for a vehicle running origin -> stop ->
+    destination; here the same geometry recurs at every interior stop of a
+    multi-stop route, with prev and nxt themselves being optimised, so a scan
+    and refine over the one free angle is both exact to machine precision and
+    simpler to keep correct.  The objective is unimodal on each side of the
+    circle, so a coarse scan brackets the minimum and golden section closes it.
+    """
+    def cost(theta: float) -> float:
+        m = centre + radius * np.array([np.cos(theta), np.sin(theta)])
+        return float(np.linalg.norm(m - prev) + np.linalg.norm(m - nxt))
+
+    n_scan = 48
+    thetas = [2.0 * np.pi * i / n_scan for i in range(n_scan)]
+    costs = [cost(t) for t in thetas]
+    i_best = int(np.argmin(costs))
+    lo = thetas[(i_best - 1) % n_scan]
+    hi = thetas[(i_best + 1) % n_scan]
+    if hi < lo:
+        hi += 2.0 * np.pi
+
+    inv_phi = (np.sqrt(5.0) - 1.0) / 2.0
+    a, b = lo, hi
+    c, d = b - inv_phi * (b - a), a + inv_phi * (b - a)
+    fc, fd = cost(c), cost(d)
+    for _ in range(60):
+        if fc < fd:
+            b, d, fd = d, c, fc
+            c = b - inv_phi * (b - a)
+            fc = cost(c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + inv_phi * (b - a)
+            fd = cost(d)
+        if b - a < 1e-12:
+            break
+    theta = 0.5 * (a + b)
+    return centre + radius * np.array([np.cos(theta), np.sin(theta)])
+
+
 def _optimize_stop_on_segment(
     prev: np.ndarray,
     nxt: np.ndarray,
     anchor: np.ndarray,
     radius: float,
 ) -> np.ndarray:
-    """
-    Best coordinated stop near `anchor` between predecessor and successor.
+    """Exact single-stop optimisation, in the structure of Zhang et al. Section 3.
 
-    The stop can deviate at most `radius` from the passenger's anchor point
-    (origin for pickup, destination for dropoff). For interior stops, project
-    the anchor onto the predecessor-successor segment and clip to the feasible
-    ball. For terminal stops, fall back to the closest point in the ball.
-    """
-    seg = nxt - prev
-    seg_len_sq = float(np.dot(seg, seg))
-    if seg_len_sq < 1e-18:
-        return _project_to_ball(prev, anchor, radius)
+    Minimises the vehicle's travel ||M-prev|| + ||M-nxt|| -- their SSO-VCC
+    objective is the time the vehicle reaches its next point -- subject to the
+    rider walking no further than `radius` from `anchor`.
 
-    t = float(np.dot(anchor - prev, seg)) / seg_len_sq
-    t = max(0.0, min(1.0, t))
-    proj = prev + t * seg
-    return _project_to_ball(proj, anchor, radius)
+    Two cases, theirs: a straight path when the walking ball meets the segment
+    (Lemma 2, zero detour), otherwise a detour whose stop lies on the walking
+    circle (Lemma 3).
+
+    This used to project the ANCHOR onto the segment and pull it back into the
+    ball. That is exact in the straight-path case and a heuristic in precisely
+    the detour case Lemma 3 characterises: it returns the feasible point nearest
+    the segment's closest approach to the rider, which is not generally the point
+    minimising the vehicle's detour.
+    """
+    straight = _segment_meets_ball(prev, nxt, anchor, radius)
+    if straight is not None:
+        return straight
+    return _best_stop_on_circle(prev, nxt, anchor, radius)
 
 
 def _route_anchors(events: Sequence[_Event], request_map: Dict[int, _Request]) -> List[np.ndarray]:

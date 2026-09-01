@@ -13,7 +13,8 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from lib.baselines.base import ServiceDesign
-from lib.baselines.vcc import VCC, _Request, _overflow_request_metrics, _scenario_metrics
+from lib.baselines.vcc import (VCC, _Request, _overflow_request_metrics,
+                               _optimize_stop_on_segment, _scenario_metrics)
 
 
 class VCCTests(unittest.TestCase):
@@ -80,6 +81,64 @@ class VCCTests(unittest.TestCase):
         self.assertAlmostEqual(stats["wait_h"], 0.0, places=6)
         self.assertAlmostEqual(stats["invehicle_h"], 0.0, places=6)
         self.assertAlmostEqual(stats["travel_km"], 0.0, places=6)
+
+    def test_single_stop_is_exact_not_a_projection(self):
+        """Zhang et al. Section 3: the stop minimises the VEHICLE's travel.
+
+        Two cases. Lemma 2: if the walking ball meets the segment the vehicle
+        would otherwise drive, there is a straight path and the detour is zero.
+        Lemma 3: otherwise the rider walks the full distance and the stop sits on
+        the walking circle. Checked against a fine brute-force scan.
+        """
+        rng = np.random.default_rng(11)
+
+        def cost(m, prev, nxt):
+            return float(np.linalg.norm(m - prev) + np.linalg.norm(m - nxt))
+
+        def brute(prev, nxt, anchor, w, n=20000):
+            th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+            pts = anchor + w * np.stack([np.cos(th), np.sin(th)], axis=1)
+            best = float((np.linalg.norm(pts - prev, axis=1)
+                          + np.linalg.norm(pts - nxt, axis=1)).min())
+            seg = nxt - prev
+            ll = float(np.dot(seg, seg))
+            if ll > 1e-18:
+                t = float(np.clip(np.dot(anchor - prev, seg) / ll, 0.0, 1.0))
+                if float(np.linalg.norm(prev + t * seg - anchor)) <= w:
+                    best = min(best, float(np.linalg.norm(nxt - prev)))
+            return best
+
+        worst = 0.0
+        for _ in range(300):
+            prev = rng.uniform(-5, 5, 2)
+            nxt = rng.uniform(-5, 5, 2)
+            anchor = rng.uniform(-5, 5, 2)
+            w = float(rng.uniform(0.05, 1.5))
+            got = _optimize_stop_on_segment(prev, nxt, anchor, w)
+            # never asks the rider to walk further than allowed
+            self.assertLessEqual(float(np.linalg.norm(got - anchor)), w + 1e-9)
+            worst = max(worst, cost(got, prev, nxt) - brute(prev, nxt, anchor, w))
+        self.assertLess(worst, 1e-6,
+                        f"stop placement is {worst:.2e} km worse than optimal; "
+                        f"it should be exact, not a projection")
+
+    def test_straight_path_costs_the_vehicle_nothing(self):
+        """Lemma 2: a reachable stop on the segment means a zero detour."""
+        prev = np.array([0.0, 0.0])
+        nxt = np.array([10.0, 0.0])
+        anchor = np.array([5.0, 0.2])   # 0.2 km off the line
+        got = _optimize_stop_on_segment(prev, nxt, anchor, 0.5)
+        direct = float(np.linalg.norm(nxt - prev))
+        detour = float(np.linalg.norm(got - prev) + np.linalg.norm(got - nxt))
+        self.assertAlmostEqual(detour, direct, places=9)
+
+    def test_detour_puts_the_stop_on_the_walking_circle(self):
+        """Lemma 3: out of reach of the segment, the rider walks the full W."""
+        prev = np.array([0.0, 0.0])
+        nxt = np.array([10.0, 0.0])
+        anchor = np.array([5.0, 3.0])   # 3 km off the line, W = 0.5
+        got = _optimize_stop_on_segment(prev, nxt, anchor, 0.5)
+        self.assertAlmostEqual(float(np.linalg.norm(got - anchor)), 0.5, places=6)
 
     def test_custom_simulate_uses_raw_fleet_for_cost_and_amortized_for_metric(self):
         design = ServiceDesign(
