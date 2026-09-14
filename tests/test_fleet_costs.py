@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from lib.baselines.base import ServiceDesign, evaluate_design
 from lib.baselines.fr_detour import FRDetour
 from lib.baselines.temporal_only import TemporalOnly
+from lib.crn import DemandScenarios
 
 
 class TinyGeo:
@@ -85,9 +86,24 @@ class FleetCostTests(unittest.TestCase):
         method = TemporalOnly(n_eval_scenarios=2)
         geo = TinyGeo()
 
+        # One order per period, sitting at B1's centroid (10 km, 0), so the
+        # routed kilometres and the fleet accounting are fully determined.  The
+        # evaluator takes its users from the shared draws, so demand is fixed
+        # there; this used to patch the private per-period sampler, which the
+        # evaluator no longer calls, and the patch then silently stopped
+        # applying.  The users stand exactly on their stop, so they walk zero
+        # distance and the original expectations carry over unchanged.
+        n_periods = method.eval_periods
+        scen = DemandScenarios(
+            scenarios=[np.tile([10.0, 0.0], (n_periods, 1))],
+            block_of=[np.ones(n_periods, dtype=int)],
+            times=[np.arange(n_periods, dtype=float) + 0.5],
+            Lambda=1.0, horizon_h=float(n_periods), seed=0,
+            block_ids=["B0", "B1"],
+        )
         with patch(
-            "lib.baselines.temporal_only._sample_discrete_demand",
-            return_value=(np.array([[10.0, 0.0]], dtype=float), np.array([1], dtype=int)),
+            "lib.baselines.temporal_only.sample_demand_scenarios",
+            return_value=scen,
         ), patch(
             "lib.baselines.temporal_only._solve_vrp",
             return_value=([np.array([0], dtype=int)], 6.0, [6.0]),

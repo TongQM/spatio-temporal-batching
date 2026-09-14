@@ -30,6 +30,10 @@ from lib.baselines.base import (
     _get_pos, _get_pos_road_aware, _nn_tsp_length,
 )
 from lib.constants import DEFAULT_FLEET_COST_RATE, TSP_TRAVEL_DISCOUNT
+from lib.crn import DEFAULT_CRN_SEED, _pos_km, sample_demand_scenarios
+
+# Same walking speed the shared fixed-route simulator charges.
+_WALK_SPEED_KMH = 5.04
 
 
 # ---------------------------------------------------------------------------
@@ -1018,23 +1022,42 @@ class TemporalOnly(BaselineMethod):
         wr: float,
         wv: float,
         fleet_cost_rate: float = DEFAULT_FLEET_COST_RATE,
+        **kwargs,
     ) -> EvaluationResult:
         """
-        Scenario-based VRP evaluation with realized delivery times.
+        Dispatch-wave evaluation over consecutive periods with realized routes.
 
-        Each scenario is an independent dispatch period:
-          1. Sample per-location Poisson demands at candidate locations.
-          2. Solve CVRP with K vehicles.
-          3. Compute per-customer delivery time from route structure.
+        The service is Liu and Luo's and is unchanged: a fixed set of candidate
+        locations, one wave per period, orders the available drivers cannot hold
+        carried into the next wave, driver availability carried across waves,
+        and each wave routed over the candidate locations that have orders.
 
-        No linehaul, no ODD, no walk (single depot, non-partition mode).
+        Only the USERS changed.  They come from the shared demand draws
+        (``lib.crn.sample_demand_scenarios``), so this service is scored on the
+        same arrivals as every other one.  Each user's order sits at their
+        block's candidate location, which is where the vehicle stops, and the
+        user walks from there to their own position.
+
+        This evaluator used to draw demand privately, seed 123, with every user
+        placed AT the centroid.  So it saw different arrivals from everything it
+        was compared against, and it never charged the last leg: all users in a
+        block shared one destination, a single visit served them all, and as
+        demand quadrupled its vehicle travel grew 1.1x to 2.0x against 2.8x to
+        3.9x for services routing to where users actually are.
+
+        Shared settings are taken from ``kwargs`` when the sweep supplies them:
+        ``horizon_h`` and ``crn_seed`` select the draws, ``walk_speed_kmh``
+        overrides the walking speed.  ``queueing``, ``vehicle_capacity`` and
+        ``chance_eps`` are accepted and ignored: this service models driver
+        availability through its own carryover and has its own capacity.
+
+        No linehaul and no ODD (single depot, non-partition mode).
         """
         meta = design.service_metadata
         T = float(meta.get("T_fixed", self.T_fixed))
         K = int(meta.get("dispatch_K", self._dispatch_K))
         capacity = int(meta.get("capacity", self.capacity))
         n_scenarios = int(meta.get("n_eval_scenarios", self.n_eval_scenarios))
-        Lambda_T = Lambda * T
 
         # Rebuild candidate arrays if needed (e.g. fresh instance)
         candidate_pos_km = self._candidate_pos_km
@@ -1062,11 +1085,11 @@ class TemporalOnly(BaselineMethod):
 
         speed = VEHICLE_SPEED_KMH
         discount = TSP_TRAVEL_DISCOUNT
-
-        rng = np.random.default_rng(123)
+        walk_speed = float(kwargs.get("walk_speed_kmh", _WALK_SPEED_KMH))
 
         sum_wait_h = 0.0
         sum_invehicle_h = 0.0
+        sum_walk_km = 0.0
         sum_travel_km = 0.0
         sum_customers = 0
 
@@ -1086,19 +1109,86 @@ class TemporalOnly(BaselineMethod):
         # which removed the overload the carryover is supposed to express: an
         # order that cannot be served now waits, it does not vanish.
         # ------------------------------------------------------------------
-        n_periods = max(2, int(self.eval_periods))
+        # The horizon and seed of the SHARED draws.  With a horizon supplied the
+        # waves cover exactly that horizon; without one (direct callers) they
+        # cover eval_periods waves, as before.  Replications are cut so the
+        # number of routed waves stays about n_scenarios either way, which keeps
+        # the cost of this evaluator where it was.  The draws are sequential in
+        # the seed, so the first n_reps scenarios here are the same arrivals the
+        # shared simulator uses for its first n_reps.
+        horizon_h = kwargs.get("horizon_h")
+        crn_seed = int(kwargs.get("crn_seed", DEFAULT_CRN_SEED))
+        if horizon_h is not None:
+            n_periods = max(2, int(math.ceil(float(horizon_h) / T - 1e-9)))
+            draw_h = float(horizon_h)
+        else:
+            n_periods = max(2, int(self.eval_periods))
+            draw_h = n_periods * T
         n_reps = max(1, int(n_scenarios) // n_periods)
 
-        for _ in range(n_reps):
+        block_ids = list(geodata.short_geoid_list)
+        scen = sample_demand_scenarios(
+            geodata, prob_dict, Lambda=float(Lambda), horizon_h=draw_h,
+            n_scenarios=n_reps, seed=crn_seed, block_ids=block_ids)
+
+        # Which candidate location each user's order sits at, and how far the
+        # user then walks.  When the candidates ARE the blocks, an order belongs
+        # to its own block's candidate, exactly as in Liu's discrete model.  The
+        # walk is measured from that block's centroid in the users' OWN frame:
+        # with a road network attached, candidate_pos_km is an MDS embedding in
+        # which Euclidean distance approximates road km, and a distance taken
+        # between that frame and the users' projected positions would mean
+        # nothing.  Routing keeps using candidate_pos_km, untouched.
+        n_cand = len(candidate_pos_km)
+        blocks_are_candidates = (int(getattr(self, "n_candidates", 0)) == 0
+                                 and n_cand == len(block_ids))
+        if blocks_are_candidates:
+            stop_frame = np.array([_pos_km(geodata, b) for b in block_ids],
+                                  dtype=float)
+        else:
+            # Synthetic random candidates, no road network: one frame, so the
+            # nearest candidate is both the stop and the walking origin.
+            stop_frame = np.asarray(candidate_pos_km, dtype=float)
+
+        for rep in range(n_reps):
+            pts = np.asarray(scen.scenarios[rep], dtype=float).reshape(-1, 2)
+            if blocks_are_candidates:
+                cand_of = np.asarray(scen.block_of[rep], dtype=int)
+            elif len(pts):
+                d2 = ((pts[:, None, :] - stop_frame[None, :, :]) ** 2).sum(axis=2)
+                cand_of = np.argmin(d2, axis=1)
+            else:
+                cand_of = np.empty(0, dtype=int)
+            walk_km = (np.linalg.norm(pts - stop_frame[cand_of], axis=1)
+                       if len(pts) else np.empty(0))
+            period_of = (np.minimum(n_periods - 1,
+                                    np.floor(np.asarray(scen.times[rep]) / T)
+                                    .astype(int))
+                         if len(pts) else np.empty(0, dtype=int))
+
             free_at = np.zeros(int(K), dtype=float)   # when each driver is next free
             car_pos = np.empty((0, 2), dtype=float)   # orders waiting from earlier
             car_dem = np.empty(0, dtype=int)
             car_age = np.empty(0, dtype=float)        # periods already waited
+            car_walk = np.empty(0, dtype=float)       # summed walk of those orders
 
             for n_idx in range(n_periods):
                 t_disp = n_idx * T
-                new_pos, new_dem = _sample_discrete_demand(
-                    candidate_probs, candidate_pos_km, Lambda_T, rng)
+                # This wave's orders: the users who arrived in its window,
+                # counted at the candidate location each belongs to.
+                in_wave = period_of == n_idx
+                if np.any(in_wave):
+                    counts = np.bincount(cand_of[in_wave], minlength=n_cand)
+                    walks = np.bincount(cand_of[in_wave], weights=walk_km[in_wave],
+                                        minlength=n_cand)
+                    live = np.nonzero(counts)[0]
+                    new_pos = candidate_pos_km[live]
+                    new_dem = counts[live].astype(int)
+                    new_walk = walks[live].astype(float)
+                else:
+                    new_pos = np.empty((0, 2), dtype=float)
+                    new_dem = np.empty(0, dtype=int)
+                    new_walk = np.empty(0, dtype=float)
                 # fresh orders arrived uniformly in the window that just closed
                 new_age = np.zeros(len(new_pos), dtype=float)
 
@@ -1106,15 +1196,16 @@ class TemporalOnly(BaselineMethod):
                     active_pos = np.vstack([car_pos, new_pos]) if len(new_pos) else car_pos
                     demands = np.concatenate([car_dem, new_dem]) if len(new_dem) else car_dem
                     ages = np.concatenate([car_age, new_age]) if len(new_age) else car_age
+                    wsum = np.concatenate([car_walk, new_walk]) if len(new_walk) else car_walk
                 else:
-                    active_pos, demands, ages = new_pos, new_dem, new_age
+                    active_pos, demands, ages, wsum = new_pos, new_dem, new_age, new_walk
                 if len(active_pos) == 0:
                     continue
 
                 # only drivers already back can be dispatched now
                 K_avail = int(np.sum(free_at <= t_disp + 1e-12))
                 if K_avail == 0:
-                    car_pos, car_dem, car_age = active_pos, demands, ages + 1.0
+                    car_pos, car_dem, car_age, car_walk = active_pos, demands, ages + 1.0, wsum
                     continue
 
                 # serve what the available drivers can hold; the rest waits
@@ -1127,11 +1218,14 @@ class TemporalOnly(BaselineMethod):
                     keep = max(1, min(keep, len(order)))
                     sel, rest = order[:keep], order[keep:]
                     car_pos, car_dem, car_age = active_pos[rest], demands[rest], ages[rest] + 1.0
+                    car_walk = wsum[rest]
                     active_pos, demands, ages = active_pos[sel], demands[sel], ages[sel]
+                    wsum = wsum[sel]
                 else:
                     car_pos = np.empty((0, 2), dtype=float)
                     car_dem = np.empty(0, dtype=int)
                     car_age = np.empty(0, dtype=float)
+                    car_walk = np.empty(0, dtype=float)
                 total_demand = int(demands.sum())
                 if total_demand == 0:
                     continue
@@ -1152,6 +1246,7 @@ class TemporalOnly(BaselineMethod):
                 # the periods it was held as well
                 sum_wait_h += float(np.sum(demands * (T / 2.0 + ages * T)))
                 sum_invehicle_h += sum_arrival
+                sum_walk_km += float(np.sum(wsum))
                 sum_travel_km += total_km
                 sum_customers += total_demand
 
@@ -1177,7 +1272,7 @@ class TemporalOnly(BaselineMethod):
 
         avg_wait = sum_wait_h / sum_customers
         avg_invehicle = sum_invehicle_h / sum_customers
-        avg_walk = 0.0
+        avg_walk = (sum_walk_km / max(walk_speed, 1e-9)) / sum_customers
         total_user_time = avg_wait + avg_invehicle + avg_walk
 
         # Divide by the number of dispatch periods ACTUALLY simulated, not by
