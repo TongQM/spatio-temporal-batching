@@ -110,10 +110,30 @@ def feasibility(design, geodata, prob_dict: Dict[str, float], Lambda: float,
             reason="no dispatch interval; capacity is peak occupancy, not batch size",
         )
     worst = max(loads.values())
+    # A design that BINDS this constraint must pass it.  The joint model clips
+    # each district's headway to its own capacity bound, so an optimal design at
+    # a binding regime lands exactly on lambda_bar -- and the two sides then
+    # compute the load slightly differently: the model uses the CQCP's
+    # worst-case mass (x_star^2, good to solver tolerance), this screen
+    # recomputes it from the exact nominal prob_dict.  They agree to about 1e-8
+    # relative, which an absolute 1e-9 tolerance is too tight to accept.
+    #
+    # Measured on Pittsburgh: load 7.689578588972562 against limit
+    # 7.689578291630865, over by 3e-7 -- inside the optimiser's own precision,
+    # yet rejected.  That discarded five of nine cells of the policy ablation,
+    # every one at wr=1 where capacity binds and the clip fires, and reported
+    # them as "no capacity-feasible design" rather than as a tolerance artifact.
+    #
+    # Relative, because the discrepancy is a relative solver accuracy: an
+    # absolute slack is too tight for a large lambda_bar and too loose for a
+    # small one.  1e-6 is far below any violation that means anything -- one
+    # extra rider on a 12-seat vehicle is a 13% overload, not a 0.0001% one.
+    tol = max(1e-9, 1e-6 * limit)
+    ok = bool(worst <= limit + tol)
     return CapacityCheck(
-        applicable=True, feasible=bool(worst <= limit + 1e-9),
+        applicable=True, feasible=ok,
         max_load=float(worst), limit=limit, loads=loads,
-        reason="" if worst <= limit + 1e-9
+        reason="" if ok
         else f"district load {worst:.2f} exceeds lambda_bar({capacity:g},{eps:g})={limit:.2f}",
     )
 
