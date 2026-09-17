@@ -73,6 +73,15 @@ def load(root, city):
             # Not a service anyone could run: the screen rejected every combo.
             dropped += 1
             continue
+        # Nor is a design the method failed to produce. FRDetour returns a
+        # route-less ServiceDesign when Benders finds nothing, and evaluating
+        # that gives zero fleet, zero travel and zero wait -- which plots as a
+        # point at the origin, dominating every real design on the frontier.
+        no_fleet = not (row.get("Raw fleet") or 0)
+        no_travel = abs(row.get("Total travel") or 0.0) < 1e-12
+        if row.get("design_failed") or (no_fleet and no_travel):
+            dropped += 1
+            continue
         if row.get("baseline") not in STYLE:
             continue
         out.append(row)

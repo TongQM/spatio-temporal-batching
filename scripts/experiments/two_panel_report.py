@@ -51,7 +51,58 @@ JOINT = ("Joint-Nom", "Joint-DRO")
 # undercutting Joint on cost must not be scored here as "the one-sided design
 # won".  Any other baseline present is printed for context and excluded from the
 # verdict.
-ONE_SIDED = ("Spatial-only", "Temporal-only")
+ONE_SIDED = ("Spatial-only", "Temporal-only", "Joint-CommonC")
+
+# The INTERNAL spatial-only: our partition, our objective, our evaluator, with
+# the temporal decision restricted to a single headway shared by every district.
+# Carlsson's method answers a different question -- it fixes its interval off an
+# exogenous grid AND differs from us in its other assumptions, so a gap against
+# it confounds "fixing the interval costs you something" with "their model is
+# not ours".  This row separates them, and it is the stronger benchmark: it
+# optimises the partition and the best common headway, where Carlsson takes his
+# headway as given.  Derived from the candidate grid, so it costs no extra
+# compute and is guaranteed to come from the same designs.
+INTERNAL_SPATIAL = "Joint-CommonC"
+
+
+def _internal_spatial_only(rows):
+    """Best common-interval design among a joint method's own candidates.
+
+    Returns a row in the same shape as a real one, or None when the sweep was
+    run without --common_interval_grid.
+    """
+    best = None
+    for row in rows:
+        for c in (row.get("selection_candidates") or []):
+            if not c.get("capacity_feasible", True):
+                continue
+            ctl = c.get("controls") or {}
+            if ctl.get("policy") != "common":
+                continue
+            if best is None or c["aggregate_cost"] < best[0]["aggregate_cost"]:
+                best = (c, row)
+    if best is None:
+        return None
+    c, src = best
+    out = dict(src)
+    out["baseline"] = INTERNAL_SPATIAL
+    out["Provider cost"] = c["provider_cost"]
+    out["User Total (h)"] = c["user_time_h"]
+    out["Wait (h)"] = c.get("wait_h", 0.0)
+    out["In-vehicle (h)"] = c.get("invehicle_h", 0.0)
+    out["Walk (h)"] = c.get("walk_h", 0.0)
+    out["Total travel"] = c.get("total_travel", 0.0)
+    out["Raw fleet"] = c.get("raw_fleet")
+    out["Dispatch interval (h)"] = c.get("T_h")
+    out["capacity_infeasible"] = False
+    out["design_failed"] = None
+    # Its own grid is the common-interval candidates, so the per-rider panel can
+    # re-score it under the other rule rather than reporting it as missing.
+    out["selection_candidates"] = [
+        x for r in rows for x in (r.get("selection_candidates") or [])
+        if (x.get("controls") or {}).get("policy") == "common"
+    ]
+    return out
 
 
 def _load_city(city_dir):
@@ -98,7 +149,48 @@ def _load_city(city_dir):
                           file=sys.stderr)
             name = SHORT.get(row.get("baseline"), row.get("baseline"))
             cells.setdefault((row["Lambda"], row["wr"]), {})[name] = row
+
+    # Synthesize the internal spatial-only from each joint method's own grid.
+    for service, rows in by_service.items():
+        joint_rows = [r for r in rows if r.get("baseline") in JOINT]
+        if not joint_rows:
+            continue
+        by_cell = {}
+        for r in joint_rows:
+            by_cell.setdefault((r["Lambda"], r["wr"]), []).append(r)
+        for cell_key, rs in by_cell.items():
+            derived = _internal_spatial_only(rs)
+            if derived is None:
+                continue
+            slot = cells.setdefault(cell_key, {})
+            prev = slot.get(INTERNAL_SPATIAL)
+            if prev is None or derived["Provider cost"] + derived["User Total (h)"] < \
+                    prev["Provider cost"] + prev["User Total (h)"]:
+                slot[INTERNAL_SPATIAL] = derived
     return cells
+
+
+def _not_a_service(row):
+    """True when this row is a failure the panel must not rank.
+
+    Two ways a row can look like a result and not be one.  The capacity screen
+    can reject every combo, leaving the least-overloaded infeasible design.  Or
+    the method can fail to produce a design at all: FRDetour falls back to a
+    ServiceDesign with no routes when Benders returns nothing, and evaluating
+    that gives zero fleet, zero travel and zero wait -- a free, instant,
+    perfect service, which sorts to the top of the panel.  It did: Multi-FR led
+    six of LA's and Manhattan's aggregate cells at wr=10 with a score of 0.0.
+
+    Rows written before ``design_failed`` was recorded are caught by the same
+    outcome test the sweep now applies, so old artifacts do not need re-running.
+    """
+    if row.get("capacity_infeasible"):
+        return True
+    if row.get("design_failed"):
+        return True
+    no_fleet = not (row.get("Raw fleet") or 0)
+    no_travel = abs(row.get("Total travel") or 0.0) < 1e-12
+    return bool(no_fleet and no_travel)
 
 
 def _aggregate_point(row, Lambda, wr):
@@ -113,7 +205,7 @@ def _aggregate_point(row, Lambda, wr):
     return dict(provider=prov, user=user, fleet=row.get("Raw fleet"),
                 T=row.get("Dispatch interval (h)"),
                 cost=prov + wr * user * Lambda,
-                infeasible=bool(row.get("capacity_infeasible", False)))
+                infeasible=_not_a_service(row))
 
 
 def _per_rider_point(row, wr):
@@ -138,7 +230,16 @@ def _per_rider_point(row, wr):
     return dict(provider=best["provider_cost"], user=best["user_time_h"],
                 fleet=best.get("raw_fleet"), T=best.get("T_h"),
                 cost=best["provider_cost"] + wr * best["user_time_h"],
-                infeasible=bool(row.get("capacity_infeasible", False)))
+                infeasible=_not_a_service(row))
+
+
+def _rank(pts):
+    """Sort key: cheapest first, but never a non-service above a service.
+
+    A failed design costs 0.0 and an infeasible one is not comparable, so
+    sorting on cost alone puts them at the top of the table.
+    """
+    return lambda name: (bool(pts[name].get("infeasible")), pts[name]["cost"])
 
 
 def _panel(cells, pick, title, note):
@@ -173,14 +274,15 @@ def _panel(cells, pick, title, note):
         feas_j = [n for n in joints if not pts[n].get("infeasible")]
         feas_o = [n for n in one_sided if not pts[n].get("infeasible")]
         if not feas_j or not feas_o:
-            for name in sorted(pts, key=lambda n: pts[n]["cost"]):
+            for name in sorted(pts, key=_rank(pts)):
                 p = pts[name]
-                tag = " INFEASIBLE" if p.get("infeasible") else ""
+                tag = " NOT A SERVICE" if p.get("infeasible") else ""
                 print(f"{Lambda:>5.0f}{wr:>5.0f}  {name:<14}{p['provider']:>9.2f}"
                       f"{p['user']:>9.4f}{str(p['fleet']):>4}{p['T'] or 0:>7.3f}"
                       f"{p['cost']:>11.1f}{tag}")
             side = "joint" if not feas_j else "one-sided"
-            print(f"{'':>10}  -> NOT SCORED: no capacity-feasible {side} design\n")
+            print(f"{'':>10}  -> NOT SCORED: no feasible {side} design "
+                  f"(vehicle capacity or return time)\n")
             infeasible_cells += 1
             continue
         best_joint = min(feas_j, key=lambda n: pts[n]["cost"])
@@ -195,10 +297,13 @@ def _panel(cells, pick, title, note):
             verdict, sym = "tie", "TIE "
             ties += 1
         ratios.append(pts[best_joint]["provider"] / max(pts[best_other]["provider"], 1e-12))
-        for name in sorted(pts, key=lambda n: pts[n]["cost"]):
+        for name in sorted(pts, key=_rank(pts)):
             p = pts[name]
             if pts[name].get("infeasible"):
-                star = " X"   # exceeds vehicle capacity; not a service
+                # Over capacity, or no design at all. Either way not a service,
+                # and sorted to the bottom: a failed design costs 0.0 and would
+                # otherwise head the table.
+                star = " X"
             elif name in (best_joint, best_other):
                 star = " *"
             elif name not in JOINT and name not in ONE_SIDED:
@@ -213,8 +318,8 @@ def _panel(cells, pick, title, note):
     if missing:
         print(f"  [{missing} cell(s) had no candidate grid recorded]")
     if infeasible_cells:
-        print(f"  [{infeasible_cells} cell(s) not scored: no capacity-feasible "
-              f"design on one side]")
+        print(f"  [{infeasible_cells} cell(s) not scored: no feasible design on "
+              f"one side, by vehicle capacity or return time]")
     return wins, losses, ties, ratios
 
 
