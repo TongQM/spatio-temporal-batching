@@ -22,6 +22,7 @@ from lib.baselines.base import (
     BETA, BaselineMethod, EvaluationResult, ServiceDesign,
     VEHICLE_SPEED_KMH, _effective_fleet_size, _get_pos,
     aggregate_selection_cost,
+    candidate_record,
 )
 from lib.constants import DEFAULT_FLEET_COST_RATE
 
@@ -195,16 +196,17 @@ class FullyOD(BaselineMethod):
 
         # ---- Try each candidate fleet size and keep the best ----
         if self.fleet_size_grid is not None:
-            candidates = list(self.fleet_size_grid)
+            fleet_candidates = list(self.fleet_size_grid)
         elif self.fleet_size is not None:
-            candidates = [self.fleet_size]
+            fleet_candidates = [self.fleet_size]
         else:
-            candidates = [None]  # infinite fleet (legacy)
+            fleet_candidates = [None]  # infinite fleet (legacy)
 
         best_result = None
         best_total = float("inf")
+        candidates = []
 
-        for f_cap in candidates:
+        for f_cap in fleet_candidates:
             result = self._simulate_one_fleet(
                 scenario_arrivals=scenario_arrivals,
                 fleet_cap=f_cap,
@@ -219,6 +221,10 @@ class FullyOD(BaselineMethod):
             # just one. The EvaluationResult still reports per-rider user
             # metrics for cross-method comparability.
             selection_cost = aggregate_selection_cost(result, Lambda, wr)
+            candidates.append(candidate_record(
+                result, Lambda, wr,
+                controls={"fleet_size": (int(f_cap) if f_cap is not None else None)},
+            ))
             if selection_cost < best_total:
                 best_total = selection_cost
                 best_result = result
@@ -226,6 +232,8 @@ class FullyOD(BaselineMethod):
 
         if best_result is None:
             raise RuntimeError("No OD fleet size candidate produced a result.")
+        best_result.selection_candidates = candidates
+        best_result.selected_design = design
         return best_result
 
     def _simulate_one_fleet(

@@ -220,11 +220,39 @@ def run_baseline(method, name, geodata, prob_dict, Omega_dict, J_function,
                 walk_time_override=walk_time_h,
                 tour_km_overrides=tour_km_overrides,
             )
-        # Override name to match the baseline label
-        result = EvaluationResult(
+        # Override name to match the baseline label.  Only DECLARED fields are
+        # passed: a wrapper that attaches an extra attribute to the result would
+        # otherwise reach __init__ as an unexpected keyword and take the whole
+        # cell down with it.  Anything undeclared is carried over afterwards.
+        import dataclasses as _dc
+        _fields = {f.name for f in _dc.fields(EvaluationResult)}
+        _extra = {k: v for k, v in result.__dict__.items()
+                  if k != 'name' and k not in _fields}
+        result_new = EvaluationResult(
             name=name,
-            **{k: v for k, v in result.__dict__.items() if k != 'name'},
+            **{k: v for k, v in result.__dict__.items()
+               if k != 'name' and k in _fields},
         )
+        for _k, _v in _extra.items():
+            setattr(result_new, _k, _v)
+        result = result_new
+        # A method that could not produce a design must not be reported as a
+        # service that costs nothing. FRDetour's Benders fallback returns a
+        # design carrying no routes; evaluated, that is zero fleet, zero travel
+        # and zero wait, which put Multi-FR at the top of six of LA's and
+        # Manhattan's aggregate cells at wr=10 with a score of 0.0.
+        # The design that produced this result, for the artifact to persist.
+        # A best-of-grid wrapper re-solves every combo and attaches its own
+        # winner, which is a different object from whatever design() returned;
+        # only fill in when nothing did.
+        if getattr(result, "selected_design", None) is None:
+            result.selected_design = design
+
+        failure = (getattr(design, "service_metadata", None) or {}).get("design_failed")
+        if failure:
+            result.design_failed = failure
+            print(f"NO DESIGN — {failure}")
+            return result
         print(f"done  (total_cost={result.total_cost:.4f})")
         return result
     except NotImplementedError as e:

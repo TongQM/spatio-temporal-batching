@@ -2826,7 +2826,11 @@ class FRDetour(BaselineMethod):
 
         # ---- Step 5: Map to ServiceDesign ----
         if best_solution is None:
-            # Fallback: trivial design
+            # Benders found nothing. The design below carries no routes, so the
+            # evaluator returns zero fleet, zero travel and zero wait, and the
+            # sweep used to record that as a service costing nothing and making
+            # nobody wait -- it topped six of LA's and Manhattan's aggregate
+            # cells at wr=10. Flag it so the row can say "no design" instead.
             assignment = np.eye(N)
             return ServiceDesign(
                 name=self._name, assignment=assignment,
@@ -2861,7 +2865,11 @@ class FRDetour(BaselineMethod):
                         "solve_mode": self.solve_mode,
                         "shared_candidate_library": shared_candidate_library,
                         "shared_crn": shared_crn,
-                    }
+                    },
+                    "design_failed": (
+                        "Benders returned no solution; this design carries no "
+                        "routes and serves nobody"
+                    ),
                 })
 
         _, z_star_final, _, active_trips = best_solution

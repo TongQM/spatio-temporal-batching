@@ -75,6 +75,7 @@ from lib.baselines.base import (
     _get_pos,
     _get_pos_road_aware,
     aggregate_selection_cost,
+    candidate_record,
 )
 from lib.constants import DEFAULT_FLEET_COST_RATE
 
@@ -1118,6 +1119,7 @@ class VCC(BaselineMethod):
             walk_candidates = self.max_walk_grid or (self.max_walk_km,)
             best_result = None
             best_sel = float("inf")
+            candidates = []
             for f_cap in self.fleet_size_grid:
                 for walk_km in walk_candidates:
                     result = self._simulate_one_config(
@@ -1125,11 +1127,23 @@ class VCC(BaselineMethod):
                         fleet_cost_rate, f_cap, walk_override=float(walk_km),
                     )
                     sel_cost = aggregate_selection_cost(result, Lambda, wr)
+                    # Recorded, not just compared.  Without the grid VCC could
+                    # be scored only under the rule the sweep selected on: it
+                    # showed up in the aggregate panel and was absent from the
+                    # per-rider one, and no budget-constrained frontier could be
+                    # traced for it at all.
+                    candidates.append(candidate_record(
+                        result, Lambda, wr,
+                        controls={"fleet_size": int(f_cap),
+                                  "max_walk_km": float(walk_km)},
+                    ))
                     if sel_cost < best_sel:
                         best_sel = sel_cost
                         best_result = result
             if best_result is None:
                 raise RuntimeError("No VCC config candidate produced a result.")
+            best_result.selection_candidates = candidates
+            best_result.selected_design = design
             return best_result
 
         # Original single-fleet path

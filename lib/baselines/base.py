@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -42,6 +42,13 @@ class ServiceDesign:
     vehicles_by_district: Dict[str, int] = field(default_factory=dict)
     # root → fixed-route ordering (list of global block indices in visit order)
     district_routes: Dict[str, List[int]] = field(default_factory=dict)
+    # root → {cost, K_i, F_i, alpha_i}: what the objective actually saw for this
+    # district.  The paper's claim is that a joint partition equalises the
+    # time-adjusted BURDEN while leaving demand mass unequal; without these the
+    # diagnosis can only show the second half, and "unconstrained optimisation
+    # did not happen to balance mass" is much weaker evidence than "it balanced
+    # the burden instead".
+    district_diagnostics: Dict[str, Dict[str, float]] = field(default_factory=dict)
     # High-level mode tag so non-partition designs do not have to fake districts.
     service_mode: str = "partition"
     # Mode-specific metadata for evaluators / visualizers.
@@ -134,6 +141,29 @@ class EvaluationResult:
     # value means "not screened", never "feasible".
     capacity_infeasible: Optional[bool] = None
     capacity_max_load: Optional[float] = None
+    # The ServiceDesign this result came from, so the artifact can persist the
+    # partition and intervals.  A declared field rather than an attribute set
+    # after the fact: run_baseline rebuilds the result from its __dict__, and an
+    # undeclared attribute reaches __init__ as an unexpected keyword.  Excluded
+    # from to_dict -- it is serialized separately by serialize_design.
+    selected_design: Optional["ServiceDesign"] = None
+    # Set only when the evaluator ran a FIXED number of vehicles per district.
+    # True when that many vehicles return in time on 1 - eps of dispatches,
+    # False when the district's own tours needed more.  None otherwise.
+    fleet_requirement_met: Optional[bool] = None
+    # Which constraint made a sweep cell infeasible: "capacity" (a batch does
+    # not fit the vehicle) or "return_time" (the fixed fleet cannot keep up).
+    infeasible_reason: Optional[str] = None
+
+    # What each district cost, keyed by its root block.  The model minimises the
+    # WORST district's cost; every number above is a region-wide total or a
+    # pooled average, so none of them is the quantity the design was chosen by.
+    # Reporting only those scores a design on an objective it never targeted.
+    # Populated by the queueing evaluator, which is the only one that measures
+    # users and kilometres district by district.  Each entry carries mass,
+    # provider cost, mean user time and the 90th percentile of user time, so a
+    # district's cost can be rebuilt under either user convention.
+    district_costs: Optional[Dict[str, Dict[str, float]]] = None
 
     def to_dict(self) -> dict:
         return {
@@ -194,6 +224,149 @@ def per_rider_selection_cost(result: "EvaluationResult", wr: float) -> float:
     and reporting only one of the two hides that.  Report both.
     """
     return result.provider_cost + wr * result.total_user_time
+
+
+def worst_district_cost(result: "EvaluationResult", wr: float,
+                        user_stat: str = "user_time_h") -> Optional[float]:
+    """The cost of the most expensive district, which is what the model minimises.
+
+    equ:detailobjective takes a max over districts, so a design is chosen by its
+    worst district and then reported through region-wide totals.  Those are
+    different objectives and they rank designs differently: on Pittsburgh the
+    cost-aware partition lowers the worst district in 21 of 28 cells while
+    raising the total in 16 of them.  This is the missing column.
+
+    ``user_stat`` picks which user the district is charged for: the average one
+    (``user_time_h``) or the unlucky one (``user_time_p90_h``), the model's own
+    convention being the worst user in the district.
+
+    Returns None when the evaluator recorded no per-district breakdown.
+    """
+    if not result.district_costs:
+        return None
+    return max(d["provider_cost"] + wr * d[user_stat]
+               for d in result.district_costs.values())
+
+
+def _plain(v):
+    """numpy scalars out, JSON-safe values in."""
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (np.floating,)):
+        return float(v)
+    if isinstance(v, np.ndarray):
+        return v.tolist()
+    return v
+
+
+def candidate_record(result: "EvaluationResult", Lambda: float, wr: float,
+                     controls: Dict[str, Any],
+                     capacity_feasible: bool = True) -> Dict[str, Any]:
+    """One design a method searched, in the shape every downstream panel reads.
+
+    Each of the four selection loops -- the partition wrapper, FR-Detour's, and
+    OD's and VCC's internal fleet grids -- used to keep its own record or none
+    at all.  Only the partition wrapper kept one, so OD, VCC and Multi-FR
+    appeared in the aggregate panel and were missing from the per-rider one
+    entirely, and no budget-constrained frontier could be traced for them.
+
+    Both selection rules are stored, not just the one the sweep happened to
+    select on: a panel scoring under the other rule must be able to re-score the
+    grid without re-solving it.  ``controls`` holds whatever knobs the method
+    itself varied -- K and an interval multiplier for a partition method, fleet
+    and walk tolerance for VCC -- so a frontier can say which setting produced
+    each point.
+    """
+    return {
+        "controls": {k: _plain(v) for k, v in dict(controls).items()},
+        "provider_cost": float(result.provider_cost),
+        "user_time_h": float(result.total_user_time),
+        "wait_h": float(result.avg_wait_time),
+        "invehicle_h": float(result.avg_invehicle_time),
+        "walk_h": float(result.avg_walk_time),
+        "total_travel": float(result.total_travel_cost),
+        "raw_fleet": int(result.raw_fleet_size),
+        "model_fleet": _plain(getattr(result, "model_raw_fleet_size", None)),
+        "T_h": float(result.avg_dispatch_interval),
+        "aggregate_cost": float(aggregate_selection_cost(result, Lambda, wr)),
+        "per_rider_cost": float(per_rider_selection_cost(result, wr)),
+        "capacity_feasible": bool(capacity_feasible),
+    }
+
+
+def with_common_interval(design: "ServiceDesign", c_bar: float) -> "ServiceDesign":
+    """The same partition, with ONE headway shared by every district.
+
+    The temporal lever of the 2x2 ablation.  The joint model gives each district
+    its own C_i; whether that differentiation is worth anything is a separate
+    question from whether optimizing the partition is worth anything, and the
+    two have never been separated.  Comparing against an external method with a
+    fixed headway confounds them, because that method's headway was chosen by
+    someone else and may simply be bad.  Holding OUR partition fixed and giving
+    every district the same OPTIMIZED c_bar isolates the differentiation.
+
+    Returns a copy.  ``_scaled`` learned this the hard way: mutating in place
+    rewrites the design the memo hands out, so every later variant compounds.
+    ``vehicles_by_district`` is dropped because it was sized against the old
+    per-district headways and would hand the evaluator a stale fleet.
+    """
+    import copy
+    if float(c_bar) <= 0.0:
+        raise ValueError(f"common interval must be positive, got {c_bar}")
+    d = copy.copy(design)
+    d.dispatch_intervals = {k: float(c_bar)
+                            for k in (design.dispatch_intervals or {})}
+    d.vehicles_by_district = {}
+    return d
+
+
+def serialize_design(design: "ServiceDesign",
+                     block_ids: Sequence[str]) -> Dict[str, Any]:
+    """A JSON-safe record of WHICH partition and intervals a design chose.
+
+    Artifacts used to hold scalar costs only, so the partition diagnosis -- do
+    joint partitions balance a time-adjusted burden rather than demand mass? --
+    could not be run without re-solving every cell.  That diagnosis is the
+    falsifiable half of the joint-design claim, since it predicts deliberately
+    unequal districts, so the partition has to survive to disk.
+
+    The assignment is stored as block -> root rather than as the N x N matrix:
+    the matrix is unreadable once its row order is separated from the geodata,
+    and the mapping is what every downstream question actually asks for.
+    """
+    roots = [str(r) for r in (design.district_roots or [])]
+    block_to_root = None
+    a = design.assignment
+    if a is not None and getattr(a, "ndim", 0) == 2 and a.shape[0] == len(block_ids):
+        block_to_root = {}
+        for j, b in enumerate(block_ids):
+            i = int(np.argmax(a[j]))
+            if a[j, i] > 0:
+                block_to_root[str(b)] = str(block_ids[i])
+        if not block_to_root:
+            block_to_root = None
+
+    intervals = {str(k): float(v) for k, v in (design.dispatch_intervals or {}).items()}
+    vals = sorted(intervals.values())
+    # Whether the design gave every district the SAME headway is the axis the
+    # 2x2 ablation turns on, so record it rather than making a reader infer it
+    # from floating-point equality later.
+    common = bool(vals) and (vals[-1] - vals[0]) <= 1e-9
+
+    return {
+        "service_mode": design.service_mode,
+        "depot_id": str(design.depot_id or ""),
+        "district_roots": roots,
+        "block_to_root": block_to_root,
+        "dispatch_intervals": intervals,
+        "vehicles_by_district": {str(k): int(v) for k, v
+                                 in (design.vehicles_by_district or {}).items()},
+        "district_diagnostics": {
+            str(k): {kk: float(vv) for kk, vv in (v or {}).items()}
+            for k, v in (design.district_diagnostics or {}).items()
+        },
+        "common_interval": common,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +621,11 @@ def simulate_design(
     # (Lambda, horizon) see identical demand draws without threading scenarios
     # through each baseline's own custom_simulate signature.
     crn_seed: int = 20260830,
+    # A fixed fleet per district instead of sizing it from realised tours.
+    # Workload-Balanced Regions (Carlsson et al.) dedicates exactly one vehicle
+    # to each district, so it is evaluated with 1 here.  Requires queueing,
+    # since whether that fleet keeps up can only be read off realised tours.
+    vehicles_per_district: Optional[int] = None,
 ) -> EvaluationResult:
     """
     Continuous-space Monte Carlo evaluation.
@@ -463,6 +641,10 @@ def simulate_design(
     """
     if design.assignment is None:
         raise ValueError("simulate_design requires a partition-based ServiceDesign with assignment.")
+    if vehicles_per_district is not None and not queueing:
+        raise ValueError(
+            "vehicles_per_district needs queueing=True: whether a fixed fleet "
+            "keeps up can only be checked against realised tours")
 
     block_ids = geodata.short_geoid_list
     N = len(block_ids)
@@ -754,12 +936,68 @@ def simulate_design(
             _V, _ = fleet_from_tour_sample(_tours[_d], float(T_dist[_d]),
                                            eps=float(chance_eps))
             fleet_by_district[_d] = int(_V)
+        # A service with a FIXED fleet per district runs that fleet, whatever
+        # its tours need, and pays for exactly that many vehicles.  What the
+        # tours needed is kept only to say whether the fixed fleet keeps up:
+        # it does when no district needed more, at the same 1 - eps standard
+        # the realised-tour sizing above uses.  When it does not, the shortfall
+        # is not hidden -- simulate_batched below runs the fixed fleet, so the
+        # dispatch waits for the vehicle to return and users queue.
+        fleet_requirement_met = None
+        if vehicles_per_district is not None:
+            _fixed = int(vehicles_per_district)
+            fleet_requirement_met = all(
+                int(fleet_by_district[_d]) <= _fixed
+                for _d in range(n_districts) if T_dist[_d] > 0)
+            fleet_by_district = [
+                _fixed if T_dist[_d] > 0 else int(fleet_by_district[_d])
+                for _d in range(n_districts)]
         raw_fleet_size = int(sum(fleet_by_district))
+        # Write the per-district fleet back onto the design.  evaluate_design
+        # fills this in, simulate_design never did, and the sweep runs the
+        # latter -- so every persisted design carried an empty
+        # vehicles_by_district and the partition diagnosis had no fleet to look
+        # at.  These are the realised-tour numbers, which are the ones the
+        # provider actually pays for.
+        for _d in range(n_districts):
+            design.vehicles_by_district[block_ids[roots[_d]]] = int(fleet_by_district[_d])
         _u, _p = simulate_batched(
             _scen, depot_pos, block_district, [float(t) for t in T_dist],
             float(speed_kmh), n_districts,
             fleet_by_district=fleet_by_district,
+            per_district=True,
         )
+        # What each district cost, on the same realised tours as the totals
+        # below.  The model picks a design by its WORST district, so without
+        # this the design is only ever reported on an objective it did not
+        # target.  Provider cost is that district's share of the region total,
+        # term by term, so the entries sum back to provider_cost.
+        _span = max(float(_scen.horizon_h) * len(_scen), 1e-12)
+        district_costs = {}
+        for _d in range(n_districts):
+            _root = block_ids[roots[_d]]
+            _km_rate = float((_p.km_by_district or {}).get(_d, 0.0)) / _span
+            _ud = (_u.by_district or {}).get(_d)
+            _tot = ([w + v for w, v in zip(_ud.wait_h, _ud.invehicle_h)]
+                    if _ud is not None and len(_ud) else [])
+            district_costs[str(_root)] = {
+                "mass": float(p_dist[_d]),
+                "in_district_cost": _km_rate / max(discount, 1e-12),
+                "odd_cost": float(F_dist[_d] / T_dist[_d]) if T_dist[_d] > 0 else 0.0,
+                "fleet": int(fleet_by_district[_d]),
+                "provider_cost": (_km_rate / max(discount, 1e-12)
+                                  + (float(F_dist[_d] / T_dist[_d])
+                                     if T_dist[_d] > 0 else 0.0)
+                                  + fleet_cost_rate * int(fleet_by_district[_d])),
+                "dispatch_interval_h": float(T_dist[_d]),
+                "wait_h": float(np.mean(_ud.wait_h)) if _tot else 0.0,
+                "invehicle_h": float(np.mean(_ud.invehicle_h)) if _tot else 0.0,
+                "user_time_h": float(np.mean(_tot)) if _tot else 0.0,
+                # The model charges a district for its unluckiest user, not its
+                # average one, so both conventions are recorded.
+                "user_time_p90_h": float(np.percentile(_tot, 90)) if _tot else 0.0,
+                "n_users": int(len(_tot)),
+            }
         if len(_u) > 0:
             # Wait, ride and provider distance all come from THIS simulation.
             # Taking only some of them from it and the rest from the block
@@ -831,6 +1069,8 @@ def simulate_design(
         user_cost=user_cost,
         total_cost=total_cost,
         model_raw_fleet_size=(model_raw_fleet if queueing else None),
+        fleet_requirement_met=(fleet_requirement_met if queueing else None),
+        district_costs=(district_costs if queueing else None),
     )
 
 

@@ -127,6 +127,7 @@ def _joint_design(
     synthetic_refine_factor: int,
     chance_eps: float = 0.05,
     vehicle_capacity: float = 12.0,
+    common_interval_grid=None,
 ) -> ServiceDesign:
     from lib.algorithm import Partition
 
@@ -145,8 +146,13 @@ def _joint_design(
     # comparison of vehicle sizes.  The sweep now pins one value for all of them.
     partition = Partition(opt_geodata, num_districts, opt_prob, epsilon=epsilon,
                           chance_eps=chance_eps, vehicle_capacity=vehicle_capacity)
+    # With a grid, every candidate partition is scored under ONE shared headway
+    # optimised for it, so the design returned is the best partition FOR a
+    # uniform-headway policy -- not a partition designed for per-district
+    # headways and restricted afterwards, which prices a mis-specification.
     depot_id, roots, assignment, _, district_info = partition.random_search(
         max_iters=max_iters,
+        common_interval_grid=common_interval_grid,
         prob_dict=opt_prob,
         Lambda=Lambda,
         wr=wr,
@@ -156,12 +162,33 @@ def _joint_design(
     )
     # district_info: list of (cost, root, K_i, F_i, T_star, x_star)
     dispatch_intervals = {info[1]: info[4] for info in district_info}
+    # root -> what the objective saw. info is
+    # (cost, root, K_i, F_i, T_star, x_star, alpha_i).
+    _block_ids = list(getattr(opt_geodata, "short_geoid_list", []) or [])
+    _mass = {}
+    if assignment is not None and len(_block_ids) == assignment.shape[0]:
+        import numpy as _np
+        for _j, _b in enumerate(_block_ids):
+            _i = int(_np.argmax(assignment[_j]))
+            if assignment[_j, _i] > 0:
+                _r = _block_ids[_i]
+                _mass[_r] = _mass.get(_r, 0.0) + float(opt_prob.get(_b, 0.0))
+    district_diagnostics = {
+        info[1]: {"cost": float(info[0]), "K_i": float(info[2]),
+                  "F_i": float(info[3]), "alpha_i": float(info[6]),
+                  # The quantity the whole claim is about. Block COUNT is a
+                  # poor stand-in once demand is population-weighted, which
+                  # is exactly the setting the diagnosis runs in.
+                  "mass": float(_mass.get(info[1], 0.0))}
+        for info in district_info if len(info) > 6
+    }
     return ServiceDesign(
         name=name,
         assignment=assignment,
         depot_id=depot_id,
         district_roots=list(roots),
         dispatch_intervals=dispatch_intervals,
+        district_diagnostics=district_diagnostics,
         service_mode="partition",
         service_metadata=service_metadata,
     )
@@ -175,22 +202,29 @@ class JointNom(BaselineMethod):
     """
 
     def __init__(self, max_iters: int = 200, synthetic_refine_factor: int = 2,
+                 common_interval_grid=None,
                  chance_eps: float = 0.05, vehicle_capacity: float = 12.0):
         self.max_iters = max_iters
         self.synthetic_refine_factor = synthetic_refine_factor
         self.chance_eps = float(chance_eps)
         self.vehicle_capacity = float(vehicle_capacity)
+        # None -> per-district headways (the full joint method). A grid -> one
+        # shared headway, optimised inside the search.
+        self.common_interval_grid = common_interval_grid
 
     def design(self, geodata, prob_dict, Omega_dict, J_function,
                num_districts, Lambda=1.0, wr=1.0, wv=10.0, **kwargs) -> ServiceDesign:
         return _joint_design(
-            "Joint-Nom", epsilon=0.0, max_iters=self.max_iters,
+            ("CostAware-OneHeadway" if self.common_interval_grid
+             else "CostAware-PerDistrict"),
+            epsilon=0.0, max_iters=self.max_iters,
             geodata=geodata, prob_dict=prob_dict, Omega_dict=Omega_dict,
             J_function=J_function, num_districts=num_districts,
             Lambda=Lambda, wr=wr, wv=wv,
             synthetic_refine_factor=self.synthetic_refine_factor,
             chance_eps=self.chance_eps,
             vehicle_capacity=self.vehicle_capacity,
+            common_interval_grid=self.common_interval_grid,
         )
 
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict, J_function,
