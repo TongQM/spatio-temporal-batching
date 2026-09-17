@@ -246,6 +246,55 @@ source /opt/homebrew/Caskroom/miniconda/base/etc/profile.d/conda.sh && conda act
 
 ### Smoke tests
 
+Run this before any sweep that will take hours. One regime cell, all eight
+services, then the sanity checks and the two-panel report end to end — about
+9 minutes synthetic, tens of minutes on `--real`.
+
+```bash
+./scripts/experiments/run_smoke.sh          # synthetic
+./scripts/experiments/run_smoke.sh --real   # one real city
+```
+
+Use `--real` before a city sweep specifically. Shapefile loading, the road
+network, population-weighted demand and the refined-geodata capacity screen
+exist only on that path, and bugs have lived there and nowhere else.
+
+It validates **plumbing, not conclusions**. A 4×4 synthetic grid orders the
+methods differently from Pittsburgh; that is a different instance, not a
+regression. Read the checks, not the ranking.
+
+The checker runs standalone against any sweep output, finished or partial:
+
+```bash
+python scripts/experiments/check_sweep_sanity.py results/baseline_clouds/cities_v3/la
+```
+
+It asserts what the report silently assumes: user-time and cost totals agreeing
+with their components, fleet ≥ 1, wait not running away from the method's own
+headway, a candidate grid where the per-rider panel needs one, and no infeasible
+or failed design scored as a result. Exit status is 1 on any failure, so a
+launcher can gate a long run on a short one.
+
+Two conventions worth knowing before reading its output:
+
+- **`two_panel_report.py` reads each SUBDIRECTORY of its root as a city.** Point
+  it at `results/baseline_clouds/cities_v3`, never at one city's folder — doing
+  the latter makes every service look like its own city with no methods to
+  compare against, and every cell prints as "incomplete".
+- **A service with no candidate grid is absent from the per-rider panel.** The
+  corner modes (OD, Multi-FR, VCC) record none, so they appear in the aggregate
+  panel only. That is a note, not a defect; a grid missing on *some* rows of a
+  service that records them IS a defect — those rows came from the capacity
+  fallback and are infeasible designs.
+
+The two grids that dominate sweep runtime are Temporal-only's
+(`--tp_t_grid` × `--tp_fleet_grid`, 6 × 5 = 30 APT LPs per cell) and VCC's
+(`--vcc_fleet_grid` × `--vcc_walk_grid`). Cut them for a smoke run; **leave them
+alone for a real one** — their width is the search-budget fairness fix, and
+narrowing them is exactly what that fix undid.
+
+Older ad-hoc forms, still valid for a single-method check:
+
 ```bash
 # Regime view (main) — fast baselines only, small grid
 python scripts/experiments/baseline_cloud_sweep.py \

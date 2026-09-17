@@ -101,6 +101,7 @@ from scripts.experiments.baseline_comparison import (
     zero_J,
 )
 from lib.baselines import (
+    BalancedPartition,
     CarlssonPartition,
     FullyOD,
     FRDetour,
@@ -115,6 +116,7 @@ SERVICE_STYLES = {
     "Multi-FR (Jacquillat)": dict(color="#1f77b4", marker="s"),
     "Multi-FR-Detour (Jacquillat)": dict(color="#2ca02c", marker="D"),
     "Spatial-only (Carlsson)": dict(color="#ff7f0e", marker="^"),
+    "Carlsson + per-district intervals": dict(color="#ffbb78", marker="<"),
     "Temporal-only (Liu)": dict(color="#d62728", marker="v"),
     "Joint-Nom": dict(color="#9467bd", marker="o"),
     "Joint-DRO": dict(color="#8c564b", marker="p"),
@@ -285,6 +287,19 @@ def _result_row(
     row["capacity_infeasible"] = bool(getattr(result, "capacity_infeasible", False))
     if row["capacity_infeasible"]:
         row["capacity_max_load"] = getattr(result, "capacity_max_load", None)
+        row["infeasible_reason"] = getattr(result, "infeasible_reason", None)
+    # Same rule for a method that produced no design at all. Recorded from the
+    # method's own flag where it sets one, and otherwise inferred: a row with no
+    # fleet and no travel against positive demand is not a cheap service, it is
+    # a failed solve, and scored as a service it wins every cell it appears in.
+    failure = getattr(result, "design_failed", None)
+    if not failure and lambda_value > 0:
+        no_fleet = not (result.raw_fleet_size or 0)
+        no_travel = abs(result.total_travel_cost or 0.0) < 1e-12
+        if no_fleet and no_travel:
+            failure = ("zero fleet and zero travel against positive demand -- "
+                       "no design was produced")
+    row["design_failed"] = failure or None
     for key, value in setting.items():
         if key == "setting_label":
             continue
@@ -420,6 +435,27 @@ def _run_setting_task(task: Dict[str, Any]) -> Dict[str, Any]:
         "row": row,
         "result": result.to_dict(),
     }
+    # The partition itself, so the partition diagnosis -- do joint districts
+    # balance a time-adjusted burden rather than demand mass? -- can be run off
+    # the artifacts instead of re-solving every cell.  That diagnosis is the
+    # falsifiable half of the joint-design claim: it predicts deliberately
+    # unequal districts.
+    _design = getattr(result, "selected_design", None)
+    if _design is not None:
+        from lib.baselines.base import serialize_design
+        try:
+            # Serialize against the geodata the design was SOLVED on. The joint
+            # baselines refine the grid first, so their assignment is in the
+            # refined space and matching it to the original block list silently
+            # produced an empty partition -- the same mismatch that made the
+            # capacity screen index a 100x100 matrix with 25 ids.
+            _meta = getattr(_design, "service_metadata", None) or {}
+            _sg = _meta.get("refined_geodata", geodata)
+            _blocks = list(getattr(_sg, "short_geoid_list", []) or [])
+            payload["design"] = serialize_design(_design, _blocks)
+            payload["design"]["refined"] = _sg is not geodata
+        except Exception as exc:      # never lose a result over a diagnostic
+            payload["design"] = {"error": f"{type(exc).__name__}: {exc}"}
     _save_json(setting_path, payload)
     return {
         "status": "completed",
@@ -474,7 +510,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--services", nargs="*", default=None,
                         choices=[
                             "multi_fr", "multi_fr_detour",
-                            "sp_lit", "tp_lit", "joint_nom", "joint_dro", "vcc", "od",
+                            "sp_lit", "sp_lit_per", "tp_lit", "joint_nom",
+                            "joint_dro", "vcc", "od",
+                            "balanced", "joint_one_headway", "balanced_one_headway",
                         ])
     parser.add_argument("--settings_per_baseline", type=int, default=20)
     parser.add_argument("--jobs", type=int, default=1)
@@ -537,6 +575,20 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--tp_t_grid", type=float, nargs="+", default=[0.1, 0.2, 0.3, 0.5, 0.8, 1.0],
+        help=(
+            "Temporal-only's T_fixed grid. Together with --tp_fleet_grid this "
+            "is 30 designs per cell, each an APT LP over a pre-computed H^s(K), "
+            "which makes Temporal-only the critical path of every sweep it is "
+            "in. Cut it for a smoke run; leave it alone for a real one, because "
+            "its width is the search-budget fairness fix."
+        ),
+    )
+    parser.add_argument(
+        "--tp_fleet_grid", type=float, nargs="+", default=[3, 5, 8, 12, 20],
+        help="Temporal-only's Kbar grid. See --tp_t_grid.",
+    )
+    parser.add_argument(
         "--capacity_eps",
         type=float,
         default=0.05,
@@ -569,6 +621,48 @@ def _parse_args() -> argparse.Namespace:
             "grids are searched under, and not the rule T* optimises -- so the "
             "comparison was partly best-of-17 against best-of-3. Pass '1.0' alone "
             "to restore one interval per K."
+        ),
+    )
+    parser.add_argument(
+        "--sp_t_grid", type=float, nargs="+",
+        default=[0.1, 0.2, 0.3, 0.5, 0.8, 1.0],
+        help=(
+            "Intervals (hours) searched by Workload-Balanced Regions (Carlsson). "
+            "With one vehicle per district the feasible intervals form a narrow "
+            "band: too short and the single vehicle cannot return, too long and "
+            "the batch overfills it. A coarse grid can step over the whole band "
+            "and report a cell infeasible that is not -- on Pittsburgh at "
+            "Lambda=100 the switch from one failure to the other falls between "
+            "0.3 and 0.5, which the default grid never tests."
+        ),
+    )
+    parser.add_argument(
+        "--balance_tol", type=float, default=0.15,
+        help=(
+            "Demand-mass tolerance for the `balanced` service: each district "
+            "holds within this fraction of an equal share. This is Hess et al. "
+            "(1965) as originally formulated -- the assignment step inside "
+            "random_search is the same model with the balance constraint "
+            "dropped -- so it is the spatial lever of the policy ablation, a "
+            "literature baseline rather than a strawman. Too tight and no "
+            "partition exists; the search says so instead of silently "
+            "returning an unbalanced one."
+        ),
+    )
+    parser.add_argument(
+        "--common_interval_grid", type=float, nargs="+",
+        default=[0.1, 0.2, 0.35, 0.6, 1.0, 1.75, 3.0],
+        help=(
+            "Shared headways searched by the *-one-headway services. Those "
+            "services optimise the partition UNDER a uniform-headway policy: "
+            "every candidate partition is scored at the best single interval "
+            "for it, inside the search. Scoring candidates with per-district "
+            "C_i and only afterwards forcing one headway measures a partition "
+            "designed for differentiated timing being run on uniform timing -- "
+            "a mis-specification penalty, not the value of the partition. A "
+            "grid value some district cannot absorb is skipped: capacity clips "
+            "each district to lambda_bar/(Lambda*mass_i), so an interval the "
+            "busiest district cannot hold is not a uniform policy at all."
         ),
     )
     parser.add_argument(
@@ -1003,6 +1097,32 @@ def _shared_sim_kwargs(args) -> Dict[str, Any]:
 _REGIME_INSENSITIVE_DESIGN_MEMO: Dict[Any, Any] = {}
 
 
+def _infeasible_reason(candidates) -> str:
+    """Name what would have to give for a cell to have ANY feasible pair.
+
+    Called only when no candidate passes both screens.
+
+      capacity                  seats fail everywhere, and some pair would
+                                return in time -- relaxing seats alone helps
+      return_time               return time fails everywhere, and some pair
+                                fits the vehicle -- relaxing it alone helps
+      capacity_and_return_time  each is satisfiable on its own but never
+                                together, or every pair fails both
+
+    The third is not a tie-break. On Pittsburgh at Lambda=100, short intervals
+    failed only on return time and long ones only on seats, with no pair in
+    between; labelling that "a batch does not fit the vehicle" named half of
+    the problem and pointed at the wrong fix.
+    """
+    seats_ok = any(c.get("seats_feasible", True) for c in candidates)
+    return_ok = any(c.get("return_time_feasible", True) for c in candidates)
+    if return_ok and not seats_ok:
+        return "capacity"
+    if seats_ok and not return_ok:
+        return "return_time"
+    return "capacity_and_return_time"
+
+
 class _PartitionKSweep:
     """Wrapper that sweeps num_districts for a partition baseline.
 
@@ -1064,6 +1184,21 @@ class _PartitionKSweep:
         # proposes; this only stops the aggregate panel from being a statement
         # about grid sizes.  None keeps one interval per K.
         self.t_multipliers = list(t_multipliers) if t_multipliers else None
+        # Absolute headways to ALSO evaluate with every district sharing one
+        # interval.  This is the temporal lever of the 2x2: the joint model
+        # gives each district its own C_i, and whether that differentiation is
+        # worth anything is a separate question from whether optimising the
+        # partition is.  Comparing against an external method with a fixed
+        # headway confounds the two, because that headway was chosen by someone
+        # else and may simply be bad.  Same partition, one OPTIMISED c_bar,
+        # recorded alongside -- so the gap is differentiation and nothing else.
+        # Set from base_kwargs so the recorded controls name the policy.
+        self._one_headway = bool(base_kwargs.get("common_interval_grid"))
+        # The uniform-headway policy is NOT applied here. It belongs inside the
+        # partition search -- see Partition.random_search(common_interval_grid=)
+        # -- because a partition must be optimised UNDER the policy it will run
+        # under. Restricting a finished design instead prices a
+        # mis-specification and inflated this ablation's interaction term.
         self._warned_sim_kwargs = False
         self.base_kwargs = base_kwargs
 
@@ -1108,15 +1243,25 @@ class _PartitionKSweep:
                         J_function, Lambda, wr, wv,
                         fleet_cost_rate=0.0, **kwargs):
         from lib.baselines.base import (simulate_design, aggregate_selection_cost,
+                                        candidate_record, with_common_interval,
                                         per_rider_selection_cost)
 
         from lib.capacity import feasibility
 
         best_result = None
         best_sel = float("inf")
+        best_design = None
         # Fallback if the screen rejects everything: keep the least-overloaded
         # combo rather than crashing, but never let it pass as feasible.
         fallback_result = None
+        fallback_design = None
+        # A second fallback for cells where the batch FITS but a fixed fleet
+        # cannot keep up. Kept apart from the capacity fallback, which picks
+        # the least-overloaded design; here the cheapest one is reported.
+        return_fallback = None
+        return_fallback_design = None
+        return_fallback_cost = float("inf")
+        n_return_screened = 0
         fallback_load = float("inf")
         n_screened = 0
         n_total = 0
@@ -1150,11 +1295,24 @@ class _PartitionKSweep:
                     if memo_key is not None:
                         _REGIME_INSENSITIVE_DESIGN_MEMO[memo_key] = d_base
 
-                # One solve per (K, ctor); the multipliers only re-evaluate it
-                # at neighbouring headways, so this costs simulation and not
-                # optimisation.
-                for mult in mults:
-                    d = self._scaled(d_base, mult)
+                # One solve per (K, ctor); the variants only re-evaluate it at
+                # other headways, so this costs simulation and not optimisation.
+                # Two policies share that solve: the method's own per-district
+                # intervals scaled by each multiplier, and -- when a grid is
+                # given -- the same partition with ONE headway for every
+                # district.  Recording both against one partition is what makes
+                # the temporal lever separable from the spatial one.
+                # These re-evaluate ONE solved design at neighbouring headways;
+                # they even the search budget against methods whose interval is
+                # exogenous. The uniform-headway POLICY is a different thing and
+                # lives inside the partition search, not here.
+                _policy = ("one_headway" if getattr(self, "_one_headway", False)
+                           else "per_district")
+                variants = [(self._scaled(d_base, m),
+                             {"policy": _policy, "t_multiplier": float(m)})
+                            for m in mults]
+                for d, variant_ctl in variants:
+                    mult = variant_ctl.get("t_multiplier", 1.0)
                     if hasattr(method, "custom_simulate"):
                         # A baseline's own custom_simulate takes the shared
                         # evaluator settings only if it declares **kwargs to
@@ -1205,38 +1363,82 @@ class _PartitionKSweep:
                             if chk.max_load < fallback_load:
                                 fallback_load = chk.max_load
                                 fallback_result = r
+                                fallback_design = d
 
+                    seats_ok = combo_feasible
                     sel_cost = aggregate_selection_cost(r, Lambda, wr)
+                    # A service run with a FIXED fleet per district is feasible
+                    # only if that fleet keeps up. It is folded into the same
+                    # feasibility flag the capacity screen sets, deliberately:
+                    # about twenty call sites across the report, the per-rider
+                    # panel, the frontier plot, the checker and the ablation
+                    # already exclude candidates on that flag, and a second,
+                    # separately named flag would be silently ignored by every
+                    # one of them. Which constraint failed is recorded too.
+                    return_ok = getattr(r, "fleet_requirement_met", None) is not False
+                    if not return_ok:
+                        n_return_screened += 1
+                        combo_feasible = False
+                        if seats_ok and sel_cost < return_fallback_cost:
+                            return_fallback_cost = sel_cost
+                            return_fallback = r
+                            return_fallback_design = d
                     # Every combo is recorded, feasible or not.  Recording only
                     # the screened-in ones meant a cell where the screen
                     # rejected EVERYTHING produced an empty list, the row then
                     # carried no candidates at all, and a downstream panel that
                     # keys on their presence silently skipped the cell instead
                     # of reporting that the design does not fit in the vehicle.
-                    candidates.append({
-                        "K": int(k),
-                        "ctor": {kk: (float(vv) if isinstance(vv, (int, float)) else vv)
-                                 for kk, vv in ctor_extra.items()},
-                        "t_multiplier": float(mult),
-                        "provider_cost": float(r.provider_cost),
-                        "user_time_h": float(r.total_user_time),
-                        "raw_fleet": int(r.raw_fleet_size),
-                        "model_fleet": getattr(r, "model_raw_fleet_size", None),
-                        "T_h": float(r.avg_dispatch_interval),
-                        "aggregate_cost": float(sel_cost),
-                        "per_rider_cost": float(per_rider_selection_cost(r, wr)),
-                        "capacity_feasible": bool(combo_feasible),
-                    })
+                    rec = candidate_record(
+                        r, Lambda, wr,
+                        controls={
+                            "K": int(k),
+                            **variant_ctl,
+                            **{kk: vv for kk, vv in ctor_extra.items()},
+                        },
+                        capacity_feasible=combo_feasible,
+                    )
+                    # How different this design's per-district headways are.
+                    # The ablation's precondition -- whether the model
+                    # differentiates C_i at all -- cannot be read off the
+                    # persisted design, because the design persisted is the
+                    # WINNER, and if a common-interval variant wins its spread
+                    # is zero by construction. It has to be recorded per
+                    # candidate.
+                    rec["seats_feasible"] = bool(seats_ok)
+                    rec["return_time_feasible"] = bool(return_ok)
+                    # Districts actually produced, which can be fewer than K:
+                    # Carlsson's cuts drop any region containing no block
+                    # centroid, so asking for 12 on 25 block groups may yield
+                    # fewer, and the fleet is charged for the realised count.
+                    rec["n_districts"] = len(getattr(d, "district_roots", []) or [])
+                    _iv = sorted((d.dispatch_intervals or {}).values())
+                    rec["interval_spread"] = (
+                        float((_iv[-1] - _iv[0]) / _iv[-1])
+                        if len(_iv) > 1 and _iv[-1] > 0 else 0.0
+                    )
+                    # Also at top level, so artifacts written before `controls`
+                    # existed and artifacts written after it read the same way.
+                    rec["K"] = int(k)
+                    rec["t_multiplier"] = float(mult)
+                    rec["ctor"] = {kk: (float(vv) if isinstance(vv, (int, float)) else vv)
+                                   for kk, vv in ctor_extra.items()}
+                    candidates.append(rec)
                     if not combo_feasible:
                         continue
                     if sel_cost < best_sel:
                         best_sel = sel_cost
                         best_result = r
+                        best_design = d
 
         # Never drop coverage silently: say what the screen removed.
         if n_screened:
             print(f"      [capacity] {self.base_cls.__name__}: {n_screened}/{n_total} "
                   f"combos exceed Q={self.screen_capacity} at Lambda={Lambda:g}")
+        if n_return_screened:
+            print(f"      [return-time] {self.base_cls.__name__}: {n_return_screened}/"
+                  f"{n_total} combos need more vehicles than the fixed fleet "
+                  f"at Lambda={Lambda:g}")
         if best_result is None and fallback_result is not None:
             print(f"      [capacity] {self.base_cls.__name__}: NO feasible combo at "
                   f"Q={self.screen_capacity}, Lambda={Lambda:g}; reporting the least "
@@ -1248,12 +1450,27 @@ class _PartitionKSweep:
             # win.  A reader of the JSON had no way to know.
             fallback_result.selection_candidates = candidates
             fallback_result.capacity_infeasible = True
+            fallback_result.infeasible_reason = _infeasible_reason(candidates)
             fallback_result.capacity_max_load = float(fallback_load)
+            fallback_result.selected_design = fallback_design
             return fallback_result
+        if best_result is None and return_fallback is not None:
+            print(f"      [return-time] {self.base_cls.__name__}: NO combo at "
+                  f"Lambda={Lambda:g} where the fixed fleet keeps up; reporting "
+                  f"the cheapest -- this row is INFEASIBLE")
+            return_fallback.selection_candidates = candidates
+            return_fallback.capacity_infeasible = True
+            return_fallback.infeasible_reason = _infeasible_reason(candidates)
+            return_fallback.selected_design = return_fallback_design
+            return return_fallback
         if best_result is None:
             raise RuntimeError("No partition sweep combo produced a result.")
         best_result.selection_candidates = candidates
         best_result.capacity_infeasible = False
+        best_result.infeasible_reason = None
+        # The design that WON, not the one design() happened to return: the
+        # wrapper re-solves every combo, so those are different objects.
+        best_result.selected_design = best_design
         return best_result
 
 
@@ -1301,13 +1518,15 @@ class _FRDetourSweep:
     def custom_simulate(self, design, geodata, prob_dict, Omega_dict,
                         J_function, Lambda, wr, wv,
                         fleet_cost_rate=0.0, **kwargs):
-        from lib.baselines.base import aggregate_selection_cost
+        from lib.baselines.base import aggregate_selection_cost, candidate_record
 
         args = self._design_args
         extra = dict(self._design_kw)
 
         best_result = None
         best_sel = float("inf")
+        best_design = None
+        candidates = []
 
         for delta, fleet in self.combos:
                 try:
@@ -1328,14 +1547,21 @@ class _FRDetourSweep:
                         Lambda, wr, wv, fleet_cost_rate=fleet_cost_rate,
                     )
                     sel = aggregate_selection_cost(r, Lambda, wr)
+                    candidates.append(candidate_record(
+                        r, Lambda, wr,
+                        controls={"delta": float(delta), "max_fleet": float(fleet)},
+                    ))
                     if sel < best_sel:
                         best_sel = sel
                         best_result = r
+                        best_design = d
                 except Exception as exc:
                     print(f"    [FR sweep] delta={delta}, fleet={fleet} "
                           f"failed: {exc}")
         if best_result is None:
             raise RuntimeError("All FR configs failed.")
+        best_result.selection_candidates = candidates
+        best_result.selected_design = best_design
         return best_result
 
 
@@ -1434,17 +1660,57 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             "data_group": "grid",
             "base_lambda": first_lambda,
             "base_wr": first_wr,
-            "varying_note": regime_note + " (sweep K x T_fixed; best by aggregate cost)",
+            "varying_note": regime_note + (
+                " (one vehicle per district, as in Carlsson et al.; sweep "
+                "K x T_fixed, keep pairs where every district's single vehicle "
+                "returns in time; best by aggregate cost)"),
             "settings": list(shared_settings),
             "make_method": lambda s: _PartitionKSweep(
                 CarlssonPartition,
-                k_grid=[2, 3, 4, 5, 6],
-                ctor_grid={"T_fixed": [0.1, 0.2, 0.3, 0.5, 0.8, 1.0]},
+                # In Carlsson's model the number of districts IS the number of
+                # vehicles, each dedicated to its region. Evaluated with realised-
+                # tour fleets instead, 17 of 36 cells on the four-city sweep ran
+                # more vehicles than districts -- up to 10 across 4 districts --
+                # which is not his service. With one vehicle each, the faithful
+                # remedy for a district that cannot keep up is MORE, SMALLER
+                # districts, so the grid runs past 6: Pittsburgh at Lambda=100
+                # needed about 10.
+                k_grid=list(range(2, 13)),
+                ctor_grid={"T_fixed": list(args.sp_t_grid)},
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
-                sim_kwargs=_shared_sim_kwargs(args),
+                sim_kwargs={**_shared_sim_kwargs(args), "vehicles_per_district": 1},
                 # CarlssonPartition.design with fixed T_fixed ignores
                 # (Lambda, wr, wv): memoize designs across regime points.
                 regime_insensitive=True,
+            ),
+        },
+        "sp_lit_per": {
+            "display_name": "Carlsson + per-district intervals",
+            "data_group": "grid",
+            "base_lambda": first_lambda,
+            "base_wr": first_wr,
+            "varying_note": regime_note + (
+                " (Carlsson's partition with OUR per-district interval rule, "
+                "one vehicle per district; sweep K, best by aggregate cost)"),
+            "settings": list(shared_settings),
+            # NOT Carlsson's method.  His partition balances workload so that
+            # ONE deadline works everywhere; this arm hands that partition our
+            # temporal lever instead.  It answers the obvious objection to the
+            # feasibility result -- that he could simply give each district its
+            # own interval -- and it isolates how much of the joint method's
+            # advantage is the partition rather than the schedule.
+            "make_method": lambda s: _PartitionKSweep(
+                CarlssonPartition,
+                k_grid=list(range(2, 13)),
+                ctor_grid={"T_fixed": [None]},
+                chance_eps=args.capacity_eps,
+                vehicle_capacity=args.vehicle_capacity,
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
+                sim_kwargs={**_shared_sim_kwargs(args), "vehicles_per_district": 1},
+                # T* now responds to (Lambda, wr, wv), so designs cannot be
+                # memoized across regime points the way the fixed-T arm's are.
+                regime_insensitive=False,
+                t_multipliers=list(args.joint_t_multipliers),
             ),
         },
         "tp_lit": {
@@ -1466,7 +1732,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                     # and pinned VCC to ten vehicles: it withheld the short 0.1
                     # the aggregate rule wants at Lambda=100 and the long 0.8/1.0
                     # it wants at low wr.
-                    "T_fixed": [0.1, 0.2, 0.3, 0.5, 0.8, 1.0],
+                    "T_fixed": list(args.tp_t_grid),
                     # Kbar, the shift schedule, swept rather than derived. The
                     # APT LP prices delivery time only, so left to choose it the
                     # LP takes the largest option available and Temporal-only
@@ -1475,7 +1741,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                     # sweeping it here puts the choice under the same
                     # aggregate-cost rule that picks every other method's
                     # hyperparameters, and that rule prices the fleet.
-                    "fleet_size": [3, 5, 8, 12, 20],
+                    "fleet_size": [int(f) for f in args.tp_fleet_grid],
                 },
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
                 # TemporalOnly's own argument is `capacity`, not
@@ -1503,6 +1769,70 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 # Constructor args: these drive the DESIGN's fleet binary search.
                 vehicle_capacity=args.vehicle_capacity,
                 chance_eps=args.capacity_eps,
+                sim_kwargs=_shared_sim_kwargs(args),
+                t_multipliers=list(args.joint_t_multipliers),
+            ),
+        },
+        "joint_one_headway": {
+            "display_name": "CostAware-OneHeadway",
+            "data_group": "grid",
+            "base_lambda": first_lambda,
+            "base_wr": first_wr,
+            "varying_note": (regime_note + " (cost-aware territories optimised "
+                             "UNDER one shared headway; Z10 of the 2x2)"),
+            "settings": list(shared_settings),
+            "make_method": lambda s: _PartitionKSweep(
+                JointNom, k_grid=[2, 3, 4, 5, 6],
+                max_iters=args.rs_iters,
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
+                vehicle_capacity=args.vehicle_capacity,
+                chance_eps=args.capacity_eps,
+                common_interval_grid=list(args.common_interval_grid),
+                sim_kwargs=_shared_sim_kwargs(args),
+                t_multipliers=list(args.joint_t_multipliers),
+            ),
+        },
+        "balanced_one_headway": {
+            "display_name": "Balanced-OneHeadway",
+            "data_group": "grid",
+            "base_lambda": first_lambda,
+            "base_wr": first_wr,
+            "varying_note": (regime_note + " (balanced territories under one "
+                             "shared headway; Z00 of the 2x2)"),
+            "settings": list(shared_settings),
+            "make_method": lambda s: _PartitionKSweep(
+                BalancedPartition, k_grid=[2, 3, 4, 5, 6],
+                max_iters=args.rs_iters,
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
+                vehicle_capacity=args.vehicle_capacity,
+                chance_eps=args.capacity_eps,
+                balance_tol=args.balance_tol,
+                common_interval_grid=list(args.common_interval_grid),
+                sim_kwargs=_shared_sim_kwargs(args),
+                t_multipliers=list(args.joint_t_multipliers),
+            ),
+        },
+        "balanced": {
+            "display_name": "Balanced-PerDistrict",
+            "data_group": "grid",
+            "base_lambda": first_lambda,
+            "base_wr": first_wr,
+            "varying_note": (regime_note + " (balanced territories, "
+                             "per-district headways; Hess et al. 1965 "
+                             "assignment; Z01 of the 2x2)"),
+            "settings": list(shared_settings),
+            # Deliberately identical to joint_nom's wrapper below the method
+            # class: same K grid, same restarts, same capacity screen, same
+            # evaluator settings, same interval grids. The arms must differ in
+            # the partition rule and in nothing else, or the ablation measures
+            # something other than the partition.
+            "make_method": lambda s: _PartitionKSweep(
+                BalancedPartition, k_grid=[2, 3, 4, 5, 6],
+                max_iters=args.rs_iters,
+                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
+                vehicle_capacity=args.vehicle_capacity,
+                chance_eps=args.capacity_eps,
+                balance_tol=args.balance_tol,
                 sim_kwargs=_shared_sim_kwargs(args),
                 t_multipliers=list(args.joint_t_multipliers),
             ),
@@ -1729,6 +2059,7 @@ def main() -> None:
         # riders were never held up by a busy vehicle.
         "queueing": bool(args.queueing),
         "joint_t_multipliers": list(args.joint_t_multipliers),
+        "common_interval_grid": list(args.common_interval_grid),
         "horizon_h": float(args.horizon_h),
         "crn_seed": int(args.crn_seed),
         "vehicle_capacity": float(args.vehicle_capacity),

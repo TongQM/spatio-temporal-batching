@@ -361,12 +361,25 @@ class CarlssonPartition(BaselineMethod):
 
     Parameters
     ----------
-    T_fixed    : fixed dispatch interval for all districts (hours).
+    T_fixed    : fixed dispatch interval for all districts (hours), which is
+                 the paper's own policy: one delivery deadline that every
+                 vehicle must meet, and the partition is what makes the same
+                 deadline workable everywhere.
                  If None, compute T* per district via Newton's method
                  using the same _newton_T_star formula as Joint baselines,
                  making the design regime-responsive to (Lambda, wr, wv).
+                 That variant is NOT Carlsson's method: it is his partition
+                 carrying our temporal lever, and it exists to answer whether
+                 a shared interval is what limits his design or whether the
+                 partition itself does.
     n_angles   : angular resolution for ham-sandwich line search
     resolution : side length of the fine integration grid  (resolution^2 cells)
+    chance_eps, vehicle_capacity :
+                 capacity chance-constraint settings for the per-district T*.
+                 They used to be read from the geodata alone, which carries
+                 them in one script and not in the sweep, so a sweep run at a
+                 different vehicle size would have clipped this baseline at 12
+                 seats while clipping every other method at the real one.
     """
 
     def __init__(
@@ -375,10 +388,23 @@ class CarlssonPartition(BaselineMethod):
         n_angles: int = 360,
         resolution: int = 100,
         name: str | None = None,
+        chance_eps: float | None = None,
+        vehicle_capacity: float | None = None,
+        depot_id: str | None = None,
     ):
         self.T_fixed = T_fixed
         self.n_angles = n_angles
         self.resolution = resolution
+        self.chance_eps = chance_eps
+        self.vehicle_capacity = vehicle_capacity
+        # His rule puts the depot at the centroid block.  An internal ablation
+        # against another partition rule has to hold the depot fixed, or the
+        # measured difference is partly a difference of depots: our search picks
+        # its own, and it agrees with the centroid in only 26 of 36 Pittsburgh
+        # cells.  The cuts adapt to whatever depot they are given, since mu_2
+        # integrates distance to it, so pinning one is a fair instruction rather
+        # than a handicap.
+        self.depot_id = depot_id
         self._name = name or "Carlsson"
 
     def design(
@@ -398,9 +424,12 @@ class CarlssonPartition(BaselineMethod):
         K = num_districts
         block_pos = np.array([_get_pos(geodata, b) for b in block_ids])
 
-        # Depot = centroid block
-        centroid = block_pos.mean(axis=0)
-        depot_idx = int(np.argmin(np.linalg.norm(block_pos - centroid, axis=1)))
+        # Depot = centroid block, unless one was pinned by the caller.
+        if self.depot_id is not None:
+            depot_idx = block_ids.index(self.depot_id)
+        else:
+            centroid = block_pos.mean(axis=0)
+            depot_idx = int(np.argmin(np.linalg.norm(block_pos - centroid, axis=1)))
         depot_id = block_ids[depot_idx]
 
         # Build fine grid for continuous integration
@@ -493,8 +522,11 @@ class CarlssonPartition(BaselineMethod):
                 dispatch_intervals[r] = _newton_T_star(
                     K_i, F_i, alpha_i, wr, wv,
                     Lambda=Lambda, mass=district_mass,
-                    chance_eps=getattr(geodata, 'chance_eps', 0.05),
-                    vehicle_capacity=getattr(geodata, 'vehicle_capacity', 12.0),
+                    chance_eps=(self.chance_eps if self.chance_eps is not None
+                                else getattr(geodata, 'chance_eps', 0.05)),
+                    vehicle_capacity=(
+                        self.vehicle_capacity if self.vehicle_capacity is not None
+                        else getattr(geodata, 'vehicle_capacity', 12.0)),
                 )
 
         return ServiceDesign(
