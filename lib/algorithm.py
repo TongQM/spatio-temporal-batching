@@ -92,6 +92,70 @@ class Partition:
         return block_assignment
 
 
+    def hess_balanced(self, block_centers, prob_dict, tol=0.15):
+        """Classic districting: compact districts SUBJECT TO balanced demand.
+
+        This is Hess et al. (1965) as originally formulated.  ``_Hess_model``
+        above is the same assignment problem with the balance constraint
+        dropped, because our formulation balances the spatio-temporal cost
+        instead -- which is exactly the claim the paper makes.  Putting the
+        constraint back gives the spatial lever of the policy ablation a
+        baseline from the literature rather than a strawman: if optimizing the
+        partition against routing difficulty and access cost is worth anything,
+        it has to be worth something against textbook districting.
+
+        Both models are the ASSIGNMENT STEP inside ``random_search`` /
+        ``balanced_search``.  Neither is the LBBD master: the baselines the
+        sweep runs never call ``benders_decomposition`` -- that path is used
+        only by run_lbbd.py and real_case/experiment.py.
+
+        Demand mass in each district is held within ``tol`` of an equal share.
+        An infeasible tolerance raises rather than falling back to the
+        unconstrained answer, which would return a compactness-only partition
+        wearing a balanced label.
+        """
+        assert len(block_centers) == self.num_districts, (
+            f"Got {len(block_centers)} block centers but expected "
+            f"{self.num_districts} districts")
+
+        assignment_indices = [(node, center) for node in self.short_geoid_list
+                              for center in block_centers]
+        model = gp.Model("Hess_balanced")
+        z = model.addVars(assignment_indices, vtype=GRB.BINARY, name="z")
+        model.addConstrs(
+            (gp.quicksum(z[node, center] for center in block_centers) == 1
+             for node in self.short_geoid_list), name="unique_assignment")
+        model.addConstrs((z[center, center] == 1 for center in block_centers),
+                         name="center_selection")
+
+        target = 1.0 / float(self.num_districts)
+        lo, hi = (1.0 - tol) * target, (1.0 + tol) * target
+        for center in block_centers:
+            mass = gp.quicksum(z[node, center] * float(prob_dict.get(node, 0.0))
+                               for node in self.short_geoid_list)
+            model.addConstr(mass >= lo, name=f"bal_lo_{center}")
+            model.addConstr(mass <= hi, name=f"bal_hi_{center}")
+
+        objective_terms = []
+        for node in self.short_geoid_list:
+            node_idx = self.block_to_index[node]
+            for center in block_centers:
+                center_idx = self.block_to_index[center]
+                objective_terms.append(
+                    z[node, center] * self.distance_matrix[node_idx, center_idx])
+        model.setObjective(gp.quicksum(objective_terms), GRB.MINIMIZE)
+        model.setParam('OutputFlag', 0)
+        model.optimize()
+
+        if model.SolCount == 0:
+            raise ValueError(
+                f"no partition of {len(self.short_geoid_list)} blocks into "
+                f"{self.num_districts} districts holds demand within {tol:.1%} "
+                f"of an equal share; loosen the tolerance")
+
+        return np.array([[z[node, center].X for center in block_centers]
+                         for node in self.short_geoid_list])
+
     def _recenter(self, block_centers, block_assignment):
         '''
         Recenter the block centers based on the block assignment such that the overall
@@ -206,8 +270,144 @@ class Partition:
                 expanded[j, center_idx_map[block_centers[d]]] = block_assignment[j, d]
         return expanded
 
+    def balanced_search(self, max_iters=50, prob_dict=None, Lambda=1.0, wr=1.0,
+                        wv=10.0, beta=0.7120, Omega_dict=None, J_function=None,
+                        tol=0.15, common_interval_grid=None):
+        """Classic districting: pick the partition on SPATIAL criteria alone.
+
+        The spatial lever of the policy ablation.  It borrows this class's own
+        machinery -- the same random restarts, the same assign/recenter loop,
+        the same depot optimisation, the same per-district interval solve -- and
+        changes exactly two things:
+
+        1. blocks are grouped by ``hess_balanced`` (compact AND demand-balanced,
+           Hess et al. 1965) rather than by compactness alone; and
+        2. the best restart is chosen by the DISTRICTING objective -- compactness
+           subject to balance -- instead of by the spatio-temporal cost.
+
+        The second change is the one that matters, and it is easy to miss:
+        ``random_search`` already assigns blocks by compactness given centers,
+        so what the joint method actually optimises is the CENTERS, selected by
+        the spatio-temporal objective.  Swapping only the assignment rule would
+        leave the joint method's spatial insight in place and understate the
+        lever.  Here nothing about routing difficulty, access cost or dispatch
+        timing informs the partition at all.
+
+        Intervals are then solved for the chosen partition by the SAME routine
+        the joint method uses, so the two arms differ in the partition and in
+        nothing else.
+
+        Returns the same 5-tuple as ``random_search``.
+        """
+        best_spatial = float('inf')
+        best = None
+        block_ids = self.short_geoid_list
+        N = len(block_ids)
+
+        for _ in range(int(max_iters)):
+            depot_id = np.random.choice(block_ids)
+            block_centers = list(np.random.choice(block_ids, self.num_districts,
+                                                  replace=False))
+            try:
+                block_assignment = self.hess_balanced(block_centers, prob_dict, tol)
+                new_centers = [self.short_geoid_list[int(c)] for c in
+                               self._recenter(block_centers, block_assignment)]
+                guard = 0
+                while sorted(block_centers) != sorted(new_centers) and guard < 20:
+                    block_centers = new_centers
+                    block_assignment = self.hess_balanced(block_centers, prob_dict, tol)
+                    new_centers = [self.short_geoid_list[int(c)] for c in
+                                   self._recenter(block_centers, block_assignment)]
+                    guard += 1
+            except ValueError:
+                # These centers admit no balanced partition; try another restart.
+                continue
+
+            # The districting objective: total distance from each block to its
+            # center.  Deliberately NOT the spatio-temporal cost -- selecting on
+            # that would smuggle the joint method's criterion back in.
+            spatial_obj = 0.0
+            for j, node in enumerate(block_ids):
+                for d, center in enumerate(block_centers):
+                    if block_assignment[j, d] > 0.5:
+                        spatial_obj += self.distance_matrix[
+                            self.block_to_index[node], self.block_to_index[center]]
+
+            if spatial_obj < best_spatial:
+                best_spatial = spatial_obj
+                expanded = (self._expand_assignment_matrix(block_assignment, block_centers)
+                            if block_assignment.shape[1] != N else block_assignment)
+                best = (expanded, list(block_centers))
+
+        if best is None:
+            raise ValueError(
+                f"no balanced partition found in {max_iters} restarts at "
+                f"tol={tol:.1%}; loosen the tolerance")
+
+        expanded_assignment, block_centers = best
+        # Depot and intervals come from the joint method's own routines, so the
+        # arms differ in the partition alone.
+        depot = self.optimize_depot_location(expanded_assignment, block_centers, prob_dict)
+        assignment, roots = self.relocate_roots_to_depot_closest(expanded_assignment, depot)
+        # The partition itself is chosen on spatial criteria alone; the
+        # intervals are then solved by the joint method's own routine, under
+        # whichever temporal policy this arm runs. Passing the grid gives one
+        # shared headway optimised for this partition rather than per-district
+        # ones -- so the classic arm's common-interval cell is a partition
+        # PRICED under a uniform headway, not one designed for differentiated
+        # timing and then restricted.
+        if common_interval_grid:
+            obj_val, _c_star, district_info = self._best_common_interval(
+                assignment, depot, prob_dict, Lambda, wr, wv, beta,
+                Omega_dict, J_function, common_interval_grid)
+        else:
+            obj_val, district_info = self.evaluate_partition_objective(
+                assignment, depot, prob_dict, Lambda, wr, wv, beta, Omega_dict, J_function)
+        return depot, roots, assignment, obj_val, district_info
+
+    def _best_common_interval(self, assignment, depot, prob_dict, Lambda, wr, wv,
+                              beta, Omega_dict, J_function, grid):
+        """Cheapest SINGLE interval shared by every district of one partition.
+
+        The inner problem of a common-interval policy.  Each district's cost is
+        convex in its own interval and the partition objective is a max over
+        districts, so the shared interval faces a convex 1-D problem; a grid is
+        enough here and avoids a second Newton path.
+        """
+        best = (float("inf"), None, None)
+        for c in grid:
+            obj, info = self.evaluate_partition_objective(
+                assignment, depot, prob_dict, Lambda, wr, wv, beta,
+                Omega_dict, J_function, T_override=float(c))
+            # A requested interval that some district cannot absorb is clipped
+            # back to that district's own capacity bound, lambda_bar/(Lambda *
+            # mass_i), inside the CQCP. Districts with different demand get
+            # clipped to different values, so the interval silently stops being
+            # common. Such a c is not a uniform-headway policy at all and is
+            # skipped: the shared headway an operator can actually publish is
+            # bounded by its BUSIEST district.
+            Ts = [i[4] for i in info]
+            if not Ts or (max(Ts) - min(Ts)) > 1e-6:
+                continue
+            if obj < best[0]:
+                best = (obj, float(c), info)
+        if best[1] is None:
+            # Nothing in the grid is uniformly feasible. Fall back to the
+            # tightest capacity bound across districts -- the headway the
+            # busiest district permits -- rather than reporting no design.
+            _, info0 = self.evaluate_partition_objective(
+                assignment, depot, prob_dict, Lambda, wr, wv, beta,
+                Omega_dict, J_function, T_override=float(min(grid)))
+            c_cap = min(i[4] for i in info0) if info0 else float(min(grid))
+            obj, info = self.evaluate_partition_objective(
+                assignment, depot, prob_dict, Lambda, wr, wv, beta,
+                Omega_dict, J_function, T_override=float(c_cap))
+            best = (obj, float(c_cap), info)
+        return best
+
     def random_search(self, max_iters=1000, prob_dict=None, Lambda=1.0, wr=1.0, wv=10.0, beta=0.7120,
-                      Omega_dict=None, J_function=None, T_override=None):
+                      Omega_dict=None, J_function=None, T_override=None,
+                      common_interval_grid=None):
         """
         Enhanced randomized search with depot optimization and ODD cost integration.
         
@@ -253,12 +453,25 @@ class Partition:
             # Optimize depot location for this partition
             optimized_depot = self.optimize_depot_location(expanded_assignment, block_centers, prob_dict)
             
-            # Evaluate partition with optimized depot
-            obj_val, district_info = self.evaluate_partition_objective(
-                expanded_assignment, optimized_depot, prob_dict, Lambda, wr, wv, beta, Omega_dict, J_function,
-                T_override=T_override
-            )
-            
+            # Evaluate partition with optimized depot.
+            #
+            # With common_interval_grid set, the candidate is scored under a
+            # SINGLE shared interval, itself optimised for this partition. That
+            # is what makes the spatial lever honest: scoring candidates with
+            # per-district C_i and only afterwards forcing one headway measures
+            # a partition designed for differentiated timing being run on
+            # uniform timing -- a mis-specification penalty, not the value of
+            # optimising the partition under a uniform-headway policy.
+            if common_interval_grid:
+                obj_val, _c_star, district_info = self._best_common_interval(
+                    expanded_assignment, optimized_depot, prob_dict, Lambda, wr,
+                    wv, beta, Omega_dict, J_function, common_interval_grid)
+            else:
+                obj_val, district_info = self.evaluate_partition_objective(
+                    expanded_assignment, optimized_depot, prob_dict, Lambda, wr, wv, beta, Omega_dict, J_function,
+                    T_override=T_override
+                )
+
             # Update best solution
             if obj_val < best_obj_val:
                 best_obj_val = obj_val
@@ -267,20 +480,33 @@ class Partition:
                 best_assignment = expanded_assignment
                 best_district_info = district_info
         
-        # Apply enhanced local search to best solution
+        # Apply enhanced local search to best solution. Under a common-interval
+        # policy it is pinned to the shared interval the best restart chose, so
+        # every stage of the search sees the same policy.
+        _ls_override = T_override
+        if common_interval_grid and best_assignment is not None:
+            _, _c_star, _ = self._best_common_interval(
+                best_assignment, best_depot, prob_dict, Lambda, wr, wv, beta,
+                Omega_dict, J_function, common_interval_grid)
+            _ls_override = _c_star
         final_depot, final_centers, final_assignment, final_obj_val, final_district_info = self.local_search(
             best_block_centers, best_obj_val, prob_dict, Lambda, wr, wv, beta,
-            best_depot, Omega_dict, J_function, T_override=T_override
+            best_depot, Omega_dict, J_function, T_override=_ls_override
         )
 
         # Optionally relocate roots to be closest to depot for optimal linehaul costs
         optimized_assignment, optimized_roots = self.relocate_roots_to_depot_closest(final_assignment, final_depot)
 
         # Re-evaluate with optimized root locations
-        optimized_obj_val, optimized_district_info = self.evaluate_partition_objective(
-            optimized_assignment, final_depot, prob_dict, Lambda, wr, wv, beta, Omega_dict, J_function,
-            T_override=T_override
-        )
+        if common_interval_grid:
+            optimized_obj_val, _c_star, optimized_district_info = self._best_common_interval(
+                optimized_assignment, final_depot, prob_dict, Lambda, wr, wv, beta,
+                Omega_dict, J_function, common_interval_grid)
+        else:
+            optimized_obj_val, optimized_district_info = self.evaluate_partition_objective(
+                optimized_assignment, final_depot, prob_dict, Lambda, wr, wv, beta, Omega_dict, J_function,
+                T_override=T_override
+            )
         
         print(f"Best depot: {final_depot}")
         print(f"Original centers: {final_centers}")
@@ -1319,7 +1545,13 @@ class Partition:
                 wr=wr, wv=wv,
             )
             
-            district_info.append((cost, root, K_i, F_i, T_star, x_star))
+            # alpha_i is appended, not substituted: every caller indexes this
+            # tuple positionally. It is the district's robust route-growth rate
+            # -- the routing-difficulty channel through which the partition sets
+            # the temporal economics -- and it was being computed and thrown
+            # away, which left the partition diagnosis with no way to ask what
+            # the joint rule is actually equalising.
+            district_info.append((cost, root, K_i, F_i, T_star, x_star, alpha_i))
         
         if not district_info:
             return float('inf'), []
