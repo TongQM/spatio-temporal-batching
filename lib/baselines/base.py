@@ -40,6 +40,12 @@ class ServiceDesign:
     # it every batched service dispatches on schedule for free, which is a
     # bound rather than a service, and the binary search itself goes unchecked.
     vehicles_by_district: Dict[str, int] = field(default_factory=dict)
+    # Count-triggered dispatch: district root -> batch size b.  Set instead of
+    # (not alongside) a headway when the service dispatches once b orders have
+    # accumulated, which is Carlsson et al.'s own rule inside a region.  The
+    # headways such a design reports are OUTPUTS, b / lambda_i, kept so the
+    # shared reporting fields still mean something.
+    dispatch_batch_sizes: Dict[str, int] = field(default_factory=dict)
     # root → fixed-route ordering (list of global block indices in visit order)
     district_routes: Dict[str, List[int]] = field(default_factory=dict)
     # root → {cost, K_i, F_i, alpha_i}: what the objective actually saw for this
@@ -645,6 +651,15 @@ def simulate_design(
         raise ValueError(
             "vehicles_per_district needs queueing=True: whether a fixed fleet "
             "keeps up can only be checked against realised tours")
+    _batch_design = dict(getattr(design, "dispatch_batch_sizes", None) or {})
+    if _batch_design and not queueing:
+        raise ValueError(
+            "count-triggered dispatch needs queueing=True: a batch that fills "
+            "while the vehicle is out has no closed form")
+    if _batch_design and vehicles_per_district is None:
+        raise ValueError(
+            "count-triggered dispatch needs vehicles_per_district: the rule "
+            "publishes no headway, so a fleet cannot be sized from one")
 
     block_ids = geodata.short_geoid_list
     N = len(block_ids)
@@ -892,7 +907,8 @@ def simulate_design(
     queue_user = None
     if queueing:
         from lib.crn import sample_demand_scenarios
-        from lib.sim_metrics import simulate_batched, district_tour_hours
+        from lib.sim_metrics import (simulate_batched, simulate_count_batched,
+                                     district_tour_hours)
         from lib.fleet_sizing import fleet_from_tour_sample
         _scen = demand_scenarios if demand_scenarios is not None else \
             sample_demand_scenarios(geodata, prob_dict, Lambda=float(Lambda),
@@ -926,16 +942,17 @@ def simulate_design(
         # ------------------------------------------------------------------
         model_fleet_by_district = list(fleet_by_district)
         model_raw_fleet = int(sum(model_fleet_by_district))
-        _tours = district_tour_hours(
-            _scen, depot_pos, block_district, [float(t) for t in T_dist],
-            float(speed_kmh), n_districts,
-        )
-        for _d in range(n_districts):
-            if T_dist[_d] <= 0:
-                continue
-            _V, _ = fleet_from_tour_sample(_tours[_d], float(T_dist[_d]),
-                                           eps=float(chance_eps))
-            fleet_by_district[_d] = int(_V)
+        if not _batch_design:
+            _tours = district_tour_hours(
+                _scen, depot_pos, block_district, [float(t) for t in T_dist],
+                float(speed_kmh), n_districts,
+            )
+            for _d in range(n_districts):
+                if T_dist[_d] <= 0:
+                    continue
+                _V, _ = fleet_from_tour_sample(_tours[_d], float(T_dist[_d]),
+                                               eps=float(chance_eps))
+                fleet_by_district[_d] = int(_V)
         # A service with a FIXED fleet per district runs that fleet, whatever
         # its tours need, and pays for exactly that many vehicles.  What the
         # tours needed is kept only to say whether the fixed fleet keeps up:
@@ -961,12 +978,39 @@ def simulate_design(
         # provider actually pays for.
         for _d in range(n_districts):
             design.vehicles_by_district[block_ids[roots[_d]]] = int(fleet_by_district[_d])
-        _u, _p = simulate_batched(
-            _scen, depot_pos, block_district, [float(t) for t in T_dist],
-            float(speed_kmh), n_districts,
-            fleet_by_district=fleet_by_district,
-            per_district=True,
-        )
+        if _batch_design:
+            _b = [int(_batch_design.get(block_ids[roots[_d]], 0))
+                  for _d in range(n_districts)]
+            _u, _p = simulate_count_batched(
+                _scen, depot_pos, block_district, _b,
+                float(speed_kmh), n_districts,
+                fleet_by_district=fleet_by_district,
+                per_district=True,
+            )
+            # A count rule has no schedule to be late for, so the analogue of
+            # the return-time check is Carlsson's own stability condition: the
+            # fraction of time the vehicle is busy.  At or above one the queue
+            # grows without bound and the horizon only hides how far.
+            _span_h = max(float(_scen.horizon_h) * len(_scen), 1e-12)
+            _util = {}
+            for _d in range(n_districts):
+                _cap_h = _span_h * max(int(fleet_by_district[_d]), 1)
+                _util[_d] = float((_p.busy_h_by_district or {}).get(_d, 0.0)) / _cap_h
+            fleet_requirement_met = all(v < 1.0 for v in _util.values())
+            # The headway is now an output.  Report what the district realised,
+            # so avg_dispatch_interval and the per-district rows stay readable.
+            for _d in range(n_districts):
+                _n = int((_p.dispatches_by_district or {}).get(_d, 0))
+                if _n > 0:
+                    T_dist[_d] = _span_h / _n
+        else:
+            _util = None
+            _u, _p = simulate_batched(
+                _scen, depot_pos, block_district, [float(t) for t in T_dist],
+                float(speed_kmh), n_districts,
+                fleet_by_district=fleet_by_district,
+                per_district=True,
+            )
         # What each district cost, on the same realised tours as the totals
         # below.  The model picks a design by its WORST district, so without
         # this the design is only ever reported on an objective it did not
@@ -990,12 +1034,34 @@ def simulate_design(
                                      if T_dist[_d] > 0 else 0.0)
                                   + fleet_cost_rate * int(fleet_by_district[_d])),
                 "dispatch_interval_h": float(T_dist[_d]),
+                "batch_size": int(_batch_design.get(_root, 0)) or None,
+                "utilization": (float(_util[_d]) if _util is not None else None),
+                "dispatches": int((_p.dispatches_by_district or {}).get(_d, 0)),
                 "wait_h": float(np.mean(_ud.wait_h)) if _tot else 0.0,
                 "invehicle_h": float(np.mean(_ud.invehicle_h)) if _tot else 0.0,
                 "user_time_h": float(np.mean(_tot)) if _tot else 0.0,
                 # The model charges a district for its unluckiest user, not its
                 # average one, so both conventions are recorded.
                 "user_time_p90_h": float(np.percentile(_tot, 90)) if _tot else 0.0,
+                # A published timetable bounds the wait at one interval by
+                # construction; a count-triggered rule does not bound it at all,
+                # since a thin district waits for its twelfth order however long
+                # that takes.  Carrying people rather than parcels is the whole
+                # reason that tail matters, so it is recorded rather than left
+                # inside a mean.
+                "wait_p90_h": (float(np.percentile(_ud.wait_h, 90))
+                               if _tot else 0.0),
+                "wait_max_h": float(np.max(_ud.wait_h)) if _tot else 0.0,
+                # The wait splits in two: time until this rider's dispatch was
+                # due to leave, and time the vehicle was still out.  A timetable
+                # bounds the first by one interval and enforces the second
+                # through the fleet; a count rule bounds neither.
+                "wait_vehicle_h": (float(np.mean(_ud.vehicle_delay_h))
+                                   if _tot else 0.0),
+                "wait_vehicle_p90_h": (float(np.percentile(_ud.vehicle_delay_h, 90))
+                                       if _tot else 0.0),
+                "wait_vehicle_max_h": (float(np.max(_ud.vehicle_delay_h))
+                                       if _tot else 0.0),
                 "n_users": int(len(_tot)),
             }
         if len(_u) > 0:

@@ -93,3 +93,16 @@ class DistrictCostTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WaitTailTests(unittest.TestCase):
+    """The tail is recorded, because a timetable's claim is about the tail."""
+
+    def test_the_wait_tail_is_ordered_and_bounded_by_the_interval(self):
+        r = DistrictCostTests.r
+        for root, d in r.district_costs.items():
+            self.assertLessEqual(d["wait_h"], d["wait_p90_h"] + 1e-9)
+            self.assertLessEqual(d["wait_p90_h"], d["wait_max_h"] + 1e-9)
+            # A clock-triggered district dispatches every C hours, so nobody
+            # waits more than C unless a vehicle failed to return.
+            self.assertLessEqual(d["wait_h"], d["dispatch_interval_h"] + 1e-9)

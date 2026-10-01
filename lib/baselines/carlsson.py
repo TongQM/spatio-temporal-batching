@@ -391,7 +391,16 @@ class CarlssonPartition(BaselineMethod):
         chance_eps: float | None = None,
         vehicle_capacity: float | None = None,
         depot_id: str | None = None,
+        count_triggered: bool = False,
     ):
+        # Dispatch once the vehicle's worth of orders has accumulated, which is
+        # his own rule rather than ours: inside a region his driver runs
+        # Bertsimas and Van Ryzin's MTP policy, collecting a batch and running a
+        # TSP tour through it, with no headway anywhere in the paper.  The batch
+        # is the VEHICLE CAPACITY, not a swept parameter: both methods are given
+        # the same vehicle, and this rule simply fills it.  The headway is then
+        # an output, b / lambda_i, and it is reported as such.
+        self.count_triggered = bool(count_triggered)
         self.T_fixed = T_fixed
         self.n_angles = n_angles
         self.resolution = resolution
@@ -483,7 +492,37 @@ class CarlssonPartition(BaselineMethod):
             for j in group:
                 assignment[j, root_idx] = 1.0
 
-        # Compute dispatch intervals: fixed or per-district optimal T*
+        # Compute dispatch intervals: fixed, per-district optimal T*, or an
+        # output of the count-triggered rule.
+        if self.count_triggered:
+            q = int(self.vehicle_capacity
+                    if self.vehicle_capacity is not None
+                    else getattr(geodata, 'vehicle_capacity', 12.0))
+            dispatch_batch_sizes = {r: q for r in roots}
+            # b / lambda_i, the mean time between dispatches this rule produces.
+            # Nothing chooses it; it is reported so the shared fields that
+            # expect a headway stay meaningful.
+            dispatch_intervals = {}
+            for r in roots:
+                r_idx = block_ids.index(r)
+                mass = sum(prob_dict.get(block_ids[j], 0.0) for j in range(N)
+                           if round(assignment[j, r_idx]) == 1)
+                rate = max(float(Lambda) * mass, 1e-9)
+                dispatch_intervals[r] = q / rate
+            return ServiceDesign(
+                name=self._name,
+                assignment=assignment,
+                depot_id=depot_id,
+                district_roots=roots,
+                dispatch_intervals=dispatch_intervals,
+                dispatch_batch_sizes=dispatch_batch_sizes,
+                service_metadata={
+                    "grid_label": grid_label.copy(),
+                    "resolution": self.resolution,
+                    "dispatch_rule": "count",
+                    "batch_size": q,
+                },
+            )
         if self.T_fixed is not None:
             dispatch_intervals = {r: self.T_fixed for r in roots}
         else:

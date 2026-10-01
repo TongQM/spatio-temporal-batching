@@ -38,7 +38,7 @@ ROOT="${OUT:-results/baseline_clouds/smoke_${MODE}}"
 # it the sweep dir directly makes every service look like its own city with no
 # methods to compare against, and every cell prints as incomplete.
 OUT="${ROOT}/smoke"
-SERVICES="${SERVICES:-joint_nom joint_dro sp_lit tp_lit vcc od multi_fr multi_fr_detour}"
+SERVICES="${SERVICES:-joint_nom joint_dro sp_lit_count tp_lit vcc od multi_fr multi_fr_detour}"
 LAMBDA="${LAMBDA:-25}"
 WR="${WR:-1}"
 HORIZON="${HORIZON:-1.0}"

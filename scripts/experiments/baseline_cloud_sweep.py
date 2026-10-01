@@ -116,7 +116,8 @@ SERVICE_STYLES = {
     "Multi-FR (Jacquillat)": dict(color="#1f77b4", marker="s"),
     "Multi-FR-Detour (Jacquillat)": dict(color="#2ca02c", marker="D"),
     "Spatial-only (Carlsson)": dict(color="#ff7f0e", marker="^"),
-    "Carlsson + per-district intervals": dict(color="#ffbb78", marker="<"),
+    "Carlsson cuts + our intervals": dict(color="#ffbb78", marker="<"),
+    "Carlsson cuts + our timetable": dict(color="#d95f02", marker=">"),
     "Temporal-only (Liu)": dict(color="#d62728", marker="v"),
     "Joint-Nom": dict(color="#9467bd", marker="o"),
     "Joint-DRO": dict(color="#8c564b", marker="p"),
@@ -510,7 +511,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--services", nargs="*", default=None,
                         choices=[
                             "multi_fr", "multi_fr_detour",
-                            "sp_lit", "sp_lit_per", "tp_lit", "joint_nom",
+                            "sp_lit", "sp_lit_per", "sp_lit_count",
+                            "tp_lit", "joint_nom",
                             "joint_dro", "vcc", "od",
                             "balanced", "joint_one_headway", "balanced_one_headway",
                         ])
@@ -950,7 +952,9 @@ def _build_service_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             ),
         },
         "sp_lit": {
-            "display_name": "Spatial-only (Carlsson)",
+            # The hyper view is a per-method diagnostic, and this one sweeps a
+            # timetable his paper does not have, so it is named for what it is.
+            "display_name": "Carlsson cuts + our timetable",
             "data_group": "grid",
             "base_lambda": args.Lambda,
             "base_wr": args.wr,
@@ -1655,37 +1659,8 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 capacity=int(args.vehicle_capacity),
             ),
         },
-        "sp_lit": {
-            "display_name": "Spatial-only (Carlsson)",
-            "data_group": "grid",
-            "base_lambda": first_lambda,
-            "base_wr": first_wr,
-            "varying_note": regime_note + (
-                " (one vehicle per district, as in Carlsson et al.; sweep "
-                "K x T_fixed, keep pairs where every district's single vehicle "
-                "returns in time; best by aggregate cost)"),
-            "settings": list(shared_settings),
-            "make_method": lambda s: _PartitionKSweep(
-                CarlssonPartition,
-                # In Carlsson's model the number of districts IS the number of
-                # vehicles, each dedicated to its region. Evaluated with realised-
-                # tour fleets instead, 17 of 36 cells on the four-city sweep ran
-                # more vehicles than districts -- up to 10 across 4 districts --
-                # which is not his service. With one vehicle each, the faithful
-                # remedy for a district that cannot keep up is MORE, SMALLER
-                # districts, so the grid runs past 6: Pittsburgh at Lambda=100
-                # needed about 10.
-                k_grid=list(range(2, 13)),
-                ctor_grid={"T_fixed": list(args.sp_t_grid)},
-                screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,
-                sim_kwargs={**_shared_sim_kwargs(args), "vehicles_per_district": 1},
-                # CarlssonPartition.design with fixed T_fixed ignores
-                # (Lambda, wr, wv): memoize designs across regime points.
-                regime_insensitive=True,
-            ),
-        },
         "sp_lit_per": {
-            "display_name": "Carlsson + per-district intervals",
+            "display_name": "Carlsson cuts + our intervals",
             "data_group": "grid",
             "base_lambda": first_lambda,
             "base_wr": first_wr,
@@ -1711,6 +1686,42 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
                 # memoized across regime points the way the fixed-T arm's are.
                 regime_insensitive=False,
                 t_multipliers=list(args.joint_t_multipliers),
+            ),
+        },
+        "sp_lit_count": {
+            # His method, whole: his cuts, one vehicle per district, and his own
+            # dispatching rule.  It carries the canonical name because it is the
+            # only arm that should be read as "what Carlsson et al. would do".
+            "display_name": "Spatial-only (Carlsson)",
+            "data_group": "grid",
+            "base_lambda": first_lambda,
+            "base_wr": first_wr,
+            "varying_note": regime_note + (
+                " (his own dispatching rule: one vehicle per district leaves "
+                "when a vehicle's worth of orders has accumulated; sweep K "
+                "only, best by aggregate cost)"),
+            "settings": list(shared_settings),
+            # The faithful version of his service.  There is no headway in his
+            # paper: inside a region the driver runs Bertsimas and Van Ryzin's
+            # MTP policy, collecting a batch and routing a TSP tour through it.
+            # The batch is the VEHICLE, not a swept parameter, so that both
+            # methods are given the same 12 seats and his rule simply fills
+            # them; the number of districts stays his only design knob.
+            #
+            # No capacity screen: a batch of exactly q riders cannot overflow a
+            # q-seat vehicle, so the chance constraint that closes his feasible
+            # window under a clock does not apply to his own rule.  The
+            # stability check still runs through fleet_requirement_met, which
+            # for this rule is his workload factor rather than a return time.
+            "make_method": lambda s: _PartitionKSweep(
+                CarlssonPartition,
+                k_grid=list(range(2, 13)),
+                ctor_grid={"count_triggered": [True]},
+                chance_eps=args.capacity_eps,
+                vehicle_capacity=args.vehicle_capacity,
+                screen_capacity=None,
+                sim_kwargs={**_shared_sim_kwargs(args), "vehicles_per_district": 1},
+                regime_insensitive=False,
             ),
         },
         "tp_lit": {
@@ -1888,9 +1899,17 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
 
     selected = args.services or [
         "multi_fr", "multi_fr_detour",
-        "sp_lit", "tp_lit", "joint_nom", "joint_dro", "vcc", "od",
+        # His own dispatching rule, not his partition on our clock.  The clock
+        # arms (sp_lit, sp_lit_per) are controls that separate his partition
+        # from his schedule, and are opt-in.
+        "sp_lit_count", "tp_lit", "joint_nom", "joint_dro", "vcc", "od",
     ]
-    return {key: specs[key] for key in selected if key in specs}
+    missing = [k for k in selected if k not in specs]
+    if missing:
+        raise SystemExit(
+            f"no regime-view service named {', '.join(missing)}; available: "
+            f"{', '.join(sorted(specs))}")
+    return {key: specs[key] for key in selected}
 
 
 def _plot_cloud(df: pd.DataFrame, out_path: Path, meta: Dict[str, Any]) -> None:
