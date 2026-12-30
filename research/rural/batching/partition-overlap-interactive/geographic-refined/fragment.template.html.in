@@ -1,0 +1,182 @@
+<div id="geographic-benefit-explorer">
+<style>
+#geographic-benefit-explorer{display:flex;flex-direction:column;gap:calc(var(--font-size-base)*.85);color:var(--foreground)}
+#geographic-benefit-explorer .gb-panels{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:calc(var(--font-size-base)*1)}
+#geographic-benefit-explorer .gb-plot{position:relative;min-width:0;height:380px}
+#geographic-benefit-explorer canvas,#geographic-benefit-explorer .gb-overlay{position:absolute;inset:0;width:100%;height:380px}
+#geographic-benefit-explorer .gb-overlay{pointer-events:none}
+#geographic-benefit-explorer .gb-chart{display:block;width:100%;color:var(--foreground)}
+#geographic-benefit-explorer .gb-chart text{fill:var(--foreground);font-family:inherit}
+#geographic-benefit-explorer .gb-legend{display:flex;flex-wrap:wrap;gap:calc(var(--font-size-base)*.8)}
+#geographic-benefit-explorer .gb-dot{display:inline-block;width:20px;height:3px;vertical-align:middle;margin-right:5px}
+#geographic-benefit-explorer .gb-g{background:var(--orange)}#geographic-benefit-explorer .gb-p{background:var(--purple)}#geographic-benefit-explorer .gb-z{background:var(--foreground)}
+#geographic-benefit-explorer details>summary{color:var(--foreground)}
+#geographic-benefit-explorer .gb-hidden{display:none}
+@media(max-width:850px){#geographic-benefit-explorer .gb-panels{grid-template-columns:minmax(0,1fr)}}
+</style>
+<h3>Uniform → clustered：Global 还是地理 partition？</h3>
+<div id="gb-loading" role="status">正在载入实验结果…</div>
+<div class="viz-controls">
+<label class="form-label" for="gb-axis">横轴<select class="form-select" id="gb-axis"><option value="1">需求尺度 D：uniform → 紧凑 clusters</option><option value="0">中心间距 d：原来的视角</option></select></label>
+<label class="form-label" for="gb-width">需求集中尺度 D：<output id="gb-width-value"></output><input class="form-range" id="gb-width" type="range" min="0" max="27" step="1" value="0" disabled></label>
+<label class="form-label" for="gb-metric">图中颜色<select class="form-select" id="gb-metric" disabled><option value="0">Partition 的完整乘客时间收益</option><option value="1">Clustering：额外完整时间收益</option><option value="2">Clustering：额外乘车时间收益</option><option value="3">Clustering：额外等空闲车辆收益</option></select></label>
+<label class="form-label" for="gb-distance">选中生成中心间距 d：<output id="gb-distance-value"></output><input class="form-range" id="gb-distance" type="range" min="0" max="32" step="1" value="16" disabled></label>
+<label class="form-label" for="gb-rate">选中全区域需求 λ：<output id="gb-rate-value"></output><input class="form-range" id="gb-rate" type="range" min="0" max="104" step="1" value="32" disabled></label>
+</div>
+<div class="viz-row"><button class="btn" id="gb-play" type="button" disabled>播放 uniform → clustered</button><button class="btn" id="gb-uniform" type="button" disabled>查看 uniform 极限</button><span class="text-small">固定按 x &lt; 0 / x ≥ 0 分区 · 4 辆共享车 · 每批 4 人</span></div>
+<div class="gb-panels">
+<div class="gb-plot"><canvas id="gb-canvas" role="img" aria-label="地理 partition 收益图；可用上方原生滑块选择需求率及间距">地理分区收益图</canvas><svg class="gb-chart gb-overlay text-small" id="gb-overlay" aria-hidden="true"></svg></div>
+<svg class="gb-chart text-small" id="gb-density" role="img" aria-label="需求分布与始终固定的左右地理分区"></svg>
+</div>
+<div class="gb-legend text-small"><span><i class="gb-dot gb-g"></i>Global 容量</span><span><i class="gb-dot gb-p"></i>地理 partition 容量</span><span><i class="gb-dot gb-z"></i>当前颜色指标 = 0</span><span id="gb-color-key">蓝：partition 节省时间；红：partition 增加时间</span></div>
+<div class="text-small" id="gb-mask-key">斜纹：仅 partition 稳定 · 灰：两者超载 · 点纹：未估计 · 交叉纹：uniform 对照超载</div>
+<div id="gb-hover" class="text-small text-muted">选择图中位置，或使用上方滑块。</div>
+<div id="gb-summary" aria-live="polite"></div>
+<div id="gb-times" class="text-small"></div>
+<details><summary>辅助分析：相对 uniform 的变化</summary>
+<div id="gb-decomposition" class="text-small"></div>
+<div class="table-responsive"><table class="table table-sm"><thead><tr><th>同一 λ、车队和地理分区</th><th class="text-end">工作量节省<br>车 miles/h</th><th class="text-end">完整时间节省<br>min/人</th><th class="text-end">容量增加<br>人/h</th></tr></thead><tbody id="gb-comparison"></tbody></table></div>
+</details>
+<div class="text-small text-muted">正值 = partition 获益；“额外” = 当前需求分布的收益 − uniform 收益。全图为模拟估计；ΔD=2 miles、Δd=0.5 mile、Δλ=0.25 人/h，近容量增加长模拟点。</div>
+<details open><summary>选中需求率下：两种策略各自的完整乘客时间</summary>
+<svg id="gb-components-chart" class="gb-chart text-small" role="img" aria-label="同一需求率下 Global 与地理 partition 的完整乘客时间"></svg>
+<div class="gb-legend text-small"><span><i class="gb-dot gb-g"></i>Global</span><span><i class="gb-dot gb-p"></i>地理 partition</span></div>
+<div class="text-small text-muted">包括凑批、凑齐后等空闲车辆、乘车；仅在两种策略都稳定且已有估计的区间画线。D 是原实验的尺度参数，不是新的混合权重或严格的“rural 指数”。</div>
+</details>
+<details><summary>接近饱和：长模拟与 95% 置信区间</summary>
+<div class="viz-controls"><label class="form-label" for="gb-critical-case">校验场景<select class="form-select" id="gb-critical-case"><option value="0">Uniform demand</option><option value="1">集中需求：D=2，d=10</option><option value="2">集中需求：D=2，d=16</option></select></label></div>
+<svg id="gb-critical-chart" class="gb-chart text-small" role="img" aria-label="global 接近饱和时两种策略的等车时间及置信区间"></svg>
+<div class="table-responsive"><table class="table table-sm"><thead><tr><th>Global 负载</th><th class="text-end">同一 λ</th><th class="text-end">Global 等车 min<br>均值 ± 95% CI</th><th class="text-end">Partition 等车 min</th><th class="text-end">Global 总时间 min</th></tr></thead><tbody id="gb-critical-values"></tbody></table></div>
+<div class="text-small text-muted">每个场景：12 × 2,000,000 请求，首尾各剔除 500,000；横轴是 global 利用率，两种策略在每一点使用同一 λ。ρ=1 没有有限稳态平均等待。</div>
+</details>
+<script id="gb-packed" type="application/octet-stream">__PACKED__</script>
+<script>
+(async()=>{
+const root=document.getElementById('geographic-benefit-explorer'),$=id=>root.querySelector('#'+id);
+try{
+const bytes=Uint8Array.from(atob($('gb-packed').textContent.trim()),c=>c.charCodeAt(0));
+const data=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+const ns='http://www.w3.org/2000/svg',U=data.widths.length-1;
+let state={w:U,d:32,r:24,metric:0,axis:1},timer=null,animation=null,last=null;
+const fmt=(x,n=1)=>Number.isFinite(x)?x.toFixed(n):'—',nearest=(arr,x)=>arr.reduce((best,v,i)=>Math.abs(v-x)<Math.abs(arr[best]-x)?i:best,0);
+function restore(w){const s=w?.modelContent||w;if(!s||![1,2,3,4].includes(s.version))return null;return {w:nearest(data.widths,s.diameter??56),d:nearest(data.distances,s.distance??18),r:nearest(data.rates,s.arrivalRate??8),metric:s.version===4&&[0,1,2,3].includes(s.metric)?s.metric:0,axis:s.version===4&&s.axis===0?0:1};}
+state=restore(window.openai?.widgetState)||state;
+function save(){window.openai?.setWidgetState?.({modelContent:{version:4,diameter:data.widths[state.w],distance:data.distances[state.d],arrivalRate:data.rates[state.r],metric:state.metric,axis:state.axis,partition:'fixed geographic x<0 / x>=0'},privateContent:null}).catch(()=>{});}
+function add(parent,tag,attrs={},text){const n=document.createElementNS(ns,tag);Object.entries(attrs).forEach(([k,v])=>n.setAttribute(k,v));if(text!==undefined)n.textContent=text;parent.append(n);return n;}
+function prepare(svg,W,H,title){svg.replaceChildren();svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('height',H);add(svg,'title',{},title);}
+function path(svg,pts,attrs){let s='',on=false;for(const p of pts){if(!p){on=false;continue;}s+=(on?'L':'M')+p[0].toFixed(2)+','+p[1].toFixed(2);on=true;}return add(svg,'path',{d:s,fill:'none',...attrs});}
+function bounds(D,d){const a=D/Math.sqrt(2);return [-d/2,d/2].map(c=>[Math.max(-10,c-a/2),Math.min(10,c+a/2),Math.max(4,10-a/2),Math.min(16,10+a/2)]);}
+function overlap(D,d){const b=bounds(D,d);return Math.max(0,b[0][1]-b[1][0])/(b[0][1]-b[0][0]);}
+function metric(w,d,r,m){const i=data.incremental[w][d][r],v=data.ride_extra[w][d];return m===2?v:m===3?(i===null?null:i-v):m===1?i:data.benefit[w][d][r];}
+function metricCI(w,d,r,m){return m===2?data.ride_extra_ci[w][d]:m===3?data.queue_extra_ci[w][d][r]:m===1?data.incremental_ci[w][d][r]:data.benefit_ci[w][d][r];}
+function classification(w,d,r,m){if(m===2)return 'value';const rate=data.rates[r],cap=data.capacity[w][d];if(rate>=cap[1])return 'both';if(rate>=cap[0])return 'partition';if(m&&rate>=data.capacity[U][0][0])return 'reference';return metric(w,d,r,m)===null?'unknown':'value';}
+function slice(s){return {count:s.axis?data.widths.length:data.distances.length,geometry:i=>s.axis?{w:U-i,d:s.d}:{w:s.w,d:i},label:i=>s.axis?data.widths[U-i]:data.distances[i],chosen:s.axis?U-s.w:s.d};}
+function zeroSegments(s){const z=slice(s),seg=[];for(let di=0;di<z.count-1;di++)for(let ri=0;ri<data.rates.length-1;ri++){
+ const p=[[di,data.rates[ri]],[di+1,data.rates[ri]],[di+1,data.rates[ri+1]],[di,data.rates[ri+1]]],a=z.geometry(di),b=z.geometry(di+1);
+ const v=[metric(a.w,a.d,ri,s.metric),metric(b.w,b.d,ri,s.metric),metric(b.w,b.d,ri+1,s.metric),metric(a.w,a.d,ri+1,s.metric)];if(v.some(a=>a===null)||v.every(a=>a===0))continue;
+ const hit=[];for(let j=0;j<4;j++){const k=(j+1)%4,a=v[j],b=v[k];if((a<0&&b>=0)||(a>0&&b<=0)){const t=-a/(b-a);hit.push([p[j][0]+t*(p[k][0]-p[j][0]),p[j][1]+t*(p[k][1]-p[j][1])]);}}
+ if(hit.length===2)seg.push(hit);else if(hit.length===4){const same=(v.reduce((a,b)=>a+b,0)>0)===(v[0]>0);seg.push(same?[hit[0],hit[1]]:[hit[0],hit[3]],same?[hit[2],hit[3]]:[hit[1],hit[2]]);}
+ }return seg;}
+const probe=document.createElement('span');probe.className='gb-hidden';root.append(probe);
+function color(token){probe.style.color=`var(--${token})`;return getComputedStyle(probe).color;}
+function map(s,old=s,t=1){
+ const canvas=$('gb-canvas'),svg=$('gb-overlay'),W=canvas.clientWidth,H=380,L=48,R=15,T=27,B=47,pw=W-L-R,ph=H-T-B;
+ const z=slice(s),oz=slice(old),xx=i=>L+i/(z.count-1)*pw,yy=r=>H-B-(r-2)/26*ph,dpr=window.devicePixelRatio||1;
+ if(canvas.width!==Math.round(W*dpr)){canvas.width=Math.round(W*dpr);canvas.height=H*dpr;}const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);
+ const c={bg:color('background'),fg:color('foreground'),blue:color('blue'),red:color('red'),purple:color('purple'),muted:color('muted'),yellow:color('yellow')};
+ ctx.save();ctx.beginPath();ctx.rect(L,T,pw,ph);ctx.clip();
+ for(let di=0;di<z.count;di++)for(let ri=0;ri<data.rates.length;ri++){
+  const g=z.geometry(di),r=data.rates[ri],st=classification(g.w,g.d,ri,s.metric),v=metric(g.w,g.d,ri,s.metric);
+  const x=xx(Math.max(0,di-.5)),y=yy(Math.min(28,r+.125)),w=xx(Math.min(z.count-1,di+.5))-x+.2,h=yy(Math.max(2,r-.125))-y+.2;
+  ctx.globalAlpha=1;ctx.fillStyle=c.bg;ctx.fillRect(x,y,w,h);
+  if(st==='value'){ctx.globalAlpha=Math.min(.86,Math.abs(v)/30*.86);ctx.fillStyle=v>=0?c.blue:c.red;ctx.fillRect(x,y,w,h);}
+  else if(st==='both'){ctx.fillStyle=c.muted;ctx.fillRect(x,y,w,h);}
+  else {ctx.globalAlpha=.15;ctx.fillStyle=st==='partition'?c.purple:st==='reference'?c.blue:c.yellow;ctx.fillRect(x,y,w,h);ctx.globalAlpha=.55;ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();ctx.strokeStyle=st==='partition'?c.purple:c.fg;ctx.lineWidth=.65;
+   if(st==='unknown'){ctx.fillStyle=c.fg;for(let a=x+2;a<x+w;a+=5)for(let b=y+2;b<y+h;b+=5)ctx.fillRect(a,b,1,1);}
+   else {for(let a=x-h;a<x+w+h;a+=7){ctx.beginPath();ctx.moveTo(a,y+h);ctx.lineTo(a+h,y);ctx.stroke();if(st==='reference'){ctx.beginPath();ctx.moveTo(a,y);ctx.lineTo(a+h,y+h);ctx.stroke();}}}ctx.restore();}
+ }
+ ctx.restore();ctx.globalAlpha=1;
+ prepare(svg,W,H,'模拟的完整乘客时间收益与两种容量上限');
+ for(const i of (W<450?[0,Math.round((z.count-1)/2),z.count-1]:s.axis?[0,7,14,21,27]:[0,8,16,24,32]))add(svg,'text',{x:xx(i),y:H-B+19,'text-anchor':'middle'},z.label(i));
+ for(const r of [5,10,15,20,25])add(svg,'text',{x:L-8,y:yy(r)+4,'text-anchor':'end'},r);
+ add(svg,'line',{x1:L,x2:L,y1:T,y2:H-B,stroke:'var(--foreground)'});add(svg,'line',{x1:L,x2:W-R,y1:H-B,y2:H-B,stroke:'var(--foreground)'});
+ add(svg,'text',{x:L,y:16},'全区域需求 λ（人/h）');add(svg,'text',{x:L+pw/2,y:H-7,'text-anchor':'middle'},s.axis?'D（miles）：uniform → 紧凑 clusters':'需求生成中心间距 d（miles）');
+ for(let p=0;p<2;p++)path(svg,Array.from({length:z.count},(_,i)=>{const g=z.geometry(i),o=old.axis===s.axis?oz.geometry(i):g;return [xx(i),yy((1-t)*data.capacity[o.w][o.d][p]+t*data.capacity[g.w][g.d][p])];}),{stroke:p?'var(--purple)':'var(--orange)','stroke-width':2.3,'stroke-dasharray':p?'6 3':'none'});
+ const lines=zeroSegments(s);add(svg,'path',{d:lines.map(seg=>'M'+seg.map(p=>xx(p[0]).toFixed(2)+','+yy(p[1]).toFixed(2)).join('L')).join(''),fill:'none',stroke:'var(--foreground)','stroke-width':1.6});
+ if(s.metric){const y=yy(data.capacity[U][0][0]);add(svg,'line',{x1:L,x2:W-R,y1:y,y2:y,stroke:'var(--muted-foreground)','stroke-width':1,'stroke-dasharray':'2 4'});add(svg,'text',{x:W-R-3,y:y-5,'text-anchor':'end'},'Uniform global 容量');}
+ add(svg,'circle',{cx:xx(z.chosen),cy:yy(data.rates[s.r]),r:4.5,fill:'var(--background)',stroke:'var(--foreground)','stroke-width':1.5});
+}
+function density(s,old=s,t=1){
+ const svg=$('gb-density'),W=svg.clientWidth,H=380;prepare(svg,W,H,'地理分区固定；需求分布改变，生成标签不参与决策');
+ const scale=Math.min((W-55)/22,15),cx=(W+20)/2,xx=x=>cx+x*scale,yy=y=>H-40-y*scale;
+ const target=bounds(data.widths[s.w],data.distances[s.d]),before=bounds(data.widths[old.w],data.distances[old.d]);const b=target.map((a,j)=>a.map((v,k)=>(1-t)*before[j][k]+t*v));
+ add(svg,'text',{x:W/2,y:18,'text-anchor':'middle'},`需求支持重叠 ${fmt(100*overlap(data.widths[s.w],data.distances[s.d]),0)}%`);
+ add(svg,'text',{x:W/2,y:36,'text-anchor':'middle'},'黑线：固定地理分区');
+ add(svg,'rect',{x:xx(-10),y:yy(16),width:20*scale,height:12*scale,fill:'var(--muted)',opacity:.3});
+ for(let j=0;j<2;j++){add(svg,'rect',{x:xx(b[j][0]),y:yy(b[j][3]),width:(b[j][1]-b[j][0])*scale,height:(b[j][3]-b[j][2])*scale,fill:'none',stroke:'var(--muted-foreground)','stroke-width':.8,'stroke-dasharray':'3 3'});
+  for(let i=0;i<80;i++){const u=(i*.61803398875+j*.173)%1,v=(i*.41421356237+j*.317+.1)%1;const x=b[j][0]+u*(b[j][1]-b[j][0]),y=b[j][2]+v*(b[j][3]-b[j][2]);add(svg,'circle',{cx:xx(x),cy:yy(y),r:2,fill:x<0?'var(--purple)':'var(--orange)',opacity:.65});}}
+ add(svg,'line',{x1:xx(0),x2:xx(0),y1:yy(4),y2:yy(16),stroke:'var(--foreground)','stroke-width':1.5});
+ add(svg,'rect',{x:xx(0)-4,y:yy(0)-4,width:8,height:8,fill:'var(--foreground)'});add(svg,'text',{x:xx(0)+9,y:yy(0)+4},'Depot');
+ for(const x of [-10,0,10])add(svg,'text',{x:xx(x),y:yy(4)+17,'text-anchor':'middle'},x);
+ for(const y of [4,10,16])add(svg,'text',{x:xx(-10)-6,y:yy(y)+4,'text-anchor':'end'},y);
+ add(svg,'text',{x:W/2,y:H-8,'text-anchor':'middle'},`平均 depot 距离 ${fmt(data.depot[s.w][s.d])} miles`);
+}
+function details(){
+ const {w,d,r,metric:m}=state,rate=data.rates[r],cap=data.capacity[w][d],tu=data.tour[U][0],tc=data.tour[w][d];
+ $('gb-width').value=w;$('gb-distance').value=d;$('gb-rate').value=r;$('gb-metric').value=m;$('gb-axis').value=state.axis;
+ $('gb-width-value').textContent=data.widths[w]+' miles（方形对角线，截断前）';$('gb-distance-value').textContent=data.distances[d]+' miles';$('gb-rate-value').textContent=rate+' 人/h';
+ $('gb-color-key').textContent=m?'蓝：clustering 增加 partition 收益；红：减少收益':'蓝：Partition 更快；红：Global 更快；黑线：两者相等';
+ $('gb-mask-key').textContent=m===2?'乘车项在所有负载下均可估计；容量线仅作参考。白色为接近零，非缺失。':'斜纹：仅 partition 稳定 · 灰：两者超载 · 点纹：稳定但未估计 · 交叉纹：uniform 对照超载';
+ const cur=data.benefit[w][d][r],uniform=data.benefit[U][0][r],extra=data.incremental[w][d][r];
+ const body=$('gb-comparison');body.replaceChildren();
+ const rows=[['当前需求分布',rate/4*(tc[0]-tc[1]),cur,cap[1]-cap[0],data.benefit_ci[w][d][r]],['Uniform 对照',rate/4*(tu[0]-tu[1]),uniform,data.capacity[U][0][1]-data.capacity[U][0][0],data.benefit_ci[U][0][r]],['Clustering 额外收益',rate/4*((tc[0]-tc[1])-(tu[0]-tu[1])),extra,(cap[1]-cap[0])-(data.capacity[U][0][1]-data.capacity[U][0][0]),data.incremental_ci[w][d][r]]];
+ for(const row of rows){const tr=document.createElement('tr');row.slice(0,4).forEach((v,i)=>{const td=document.createElement(i?'td':'th');td.textContent=i?(v===null?'不可比较':fmt(v,2)):v;if(i)td.className='text-end';if(i===2&&v!==null)td.dataset.tooltip=`均值 ${fmt(v,2)}；配对 95% CI ±${fmt(row[4],2)} 分钟`;tr.append(td);});body.append(tr);}
+ const selected=metric(w,d,r,m),ci=metricCI(w,d,r,m),labels=['Partition 完整时间收益','额外完整时间收益','额外乘车时间收益','额外等空闲车辆收益'];
+ $('gb-summary').textContent=selected===null?(m&&rate>=data.capacity[U][0][0]?'Uniform global 已超载：不能比较有限的稳态乘客时间收益。':'此处没有两种策略都有效的稳态时间估计。'):`${labels[m]}：${fmt(selected,2)} ± ${fmt(ci,2)} min/人（逐点 95% CI）。`;
+ $('gb-decomposition').textContent=`额外收益分解：乘车 ${fmt(data.ride_extra[w][d],2)}；等空闲车辆 ${fmt(metric(w,d,r,3),2)}；凑批 0；合计 ${fmt(extra,2)} min/人。`;
+ const q=data.queue[w][d].map(a=>a[r]);
+ $('gb-times').textContent=q.every(v=>v!==null)?`当前：Global ${fmt(90/rate+tc[0]+q[0])} min → Partition ${fmt(180/rate+tc[1]+q[1])} min；其中等空闲车辆 ${fmt(q[0])} → ${fmt(q[1])} min。`:`当前容量：Global ${fmt(cap[0],2)}，Partition ${fmt(cap[1],2)} 人/h。`;
+}
+function critical(){
+ const c=data.critical.cases[Number($('gb-critical-case').value)],svg=$('gb-critical-chart'),W=svg.clientWidth,H=280,L=55,R=20,T=22,B=42;
+ prepare(svg,W,H,`接近饱和的等车时间，${c.case}，置信区间来自独立长模拟`);
+ const max=Math.max(...c.points.map(p=>p.global.queue+p.global.queue_ci95))*1.08,x=r=>L+(r-.9)/.095*(W-L-R),y=v=>H-B-v/max*(H-T-B);
+ for(let i=0;i<=4;i++){const v=i*max/4;add(svg,'text',{x:L-7,y:y(v)+4,'text-anchor':'end'},Math.round(v));add(svg,'line',{x1:L,x2:W-R,y1:y(v),y2:y(v),stroke:'var(--border)','stroke-width':.7});}
+ for(const r of [.9,.95,.98,.995])add(svg,'text',{x:x(r),y:H-B+18,'text-anchor':'middle'},(100*r).toFixed(r===.995?1:0)+'%');
+ for(const [key,color] of [['global','var(--orange)'],['partition','var(--purple)']]){path(svg,c.points.map(p=>[x(p.target_rho),y(p[key].queue)]),{stroke:color,'stroke-width':2});for(const p of c.points){const z=p[key],xx=x(p.target_rho);add(svg,'line',{x1:xx,x2:xx,y1:y(Math.max(0,z.queue-z.queue_ci95)),y2:y(z.queue+z.queue_ci95),stroke:color,'stroke-width':1.4});add(svg,'circle',{cx:xx,cy:y(z.queue),r:3,fill:color,'data-tooltip':`${key}：λ=${fmt(p.rate,3)}/h，等车 ${fmt(z.queue)} ± ${fmt(z.queue_ci95)} min（95% CI）`});}}
+ add(svg,'text',{x:L,y:14},'等空闲车辆（min/人）');add(svg,'text',{x:(L+W-R)/2,y:H-3,'text-anchor':'middle'},'Global 利用率（参考容量的比例）');
+ const body=$('gb-critical-values');body.replaceChildren();for(const p of c.points){const tr=document.createElement('tr');[(100*p.target_rho).toFixed(Number.isInteger(100*p.target_rho)?0:1)+'%',fmt(p.rate,3),`${fmt(p.global.queue)} ± ${fmt(p.global.queue_ci95)}`,fmt(p.partition.queue),fmt(p.global.total)].forEach((v,i)=>{const td=document.createElement(i?'td':'th');td.textContent=v;if(i)td.className='text-end';tr.append(td);});body.append(tr);}
+}
+function components(){
+ const svg=$('gb-components-chart'),W=svg.clientWidth,H=280,L=55,R=20,T=25,B=42;if(W<100)return;
+ prepare(svg,W,H,'同一需求率下 Global 与 partition 完整乘客时间');
+ const z=slice(state),rate=data.rates[state.r],series=[{p:0,color:'var(--orange)',name:'Global'},{p:1,color:'var(--purple)',name:'Partition'}];
+ function total(i,p){const g=z.geometry(i),q=data.queue[g.w][g.d][p][state.r];return q===null?null:q+data.tour[g.w][g.d][p]+(p?180:90)/rate;}
+ const values=series.flatMap(s=>Array.from({length:z.count},(_,i)=>total(i,s.p))).filter(v=>v!==null);
+ if(!values.length){add(svg,'text',{x:L,y:50},'此需求率下没有两种策略均有支持的稳态时间估计。');return;}
+ let lo=Math.min(0,...values),hi=Math.max(0,...values),pad=Math.max(1,(hi-lo)*.12);lo-=pad;hi+=pad;
+ const x=i=>L+i/(z.count-1)*(W-L-R),y=v=>H-B-(v-lo)/(hi-lo)*(H-T-B);
+ for(let j=0;j<5;j++){const v=lo+(hi-lo)*j/4;add(svg,'text',{x:L-7,y:y(v)+4,'text-anchor':'end'},fmt(v,0));add(svg,'line',{x1:L,x2:W-R,y1:y(v),y2:y(v),stroke:'var(--border)','stroke-width':.7});}
+ for(const i of (W<450?[0,Math.round((z.count-1)/2),z.count-1]:state.axis?[0,7,14,21,27]:[0,8,16,24,32]))add(svg,'text',{x:x(i),y:H-B+18,'text-anchor':'middle'},z.label(i));
+ for(const s of series){path(svg,Array.from({length:z.count},(_,i)=>{const v=total(i,s.p);return v===null?null:[x(i),y(v)];}),{stroke:s.color,'stroke-width':2,'stroke-dasharray':s.p?'5 3':'none'});for(let i=0;i<z.count;i++){const v=total(i,s.p);if(v!==null)add(svg,'circle',{cx:x(i),cy:y(v),r:2.5,fill:s.color,'data-tooltip':`${s.name}：${state.axis?'D':'d'}=${z.label(i)}，完整时间 ${fmt(v,2)} min/人`});}}
+ add(svg,'text',{x:L,y:15},`完整时间 min/人 · ${state.axis?'d='+data.distances[state.d]:'D='+data.widths[state.w]} · λ=${rate}/h`);add(svg,'text',{x:(W+L-R)/2,y:H-3,'text-anchor':'middle'},state.axis?'D（miles）：uniform → 紧凑 clusters':'需求生成中心间距 d（miles）');
+}
+function update(animate=false){details();components();const prev=last||{...state},target={...state};last=target;if(animation)cancelAnimationFrame(animation);
+ if(!animate||matchMedia('(prefers-reduced-motion: reduce)').matches){map(target);density(target);return;}
+ const start=performance.now();function frame(now){const t=Math.min(1,(now-start)/180);if(!root.isConnected)return;map(target,prev,t);density(target,prev,t);if(t<1)animation=requestAnimationFrame(frame);}animation=requestAnimationFrame(frame);}
+function stop(){clearTimeout(timer);timer=null;$('gb-play').textContent='播放 uniform → clustered';}
+for(const [id,key] of [['gb-width','w'],['gb-distance','d'],['gb-rate','r'],['gb-metric','metric'],['gb-axis','axis']]){$(id).disabled=false;$(id).addEventListener('input',()=>{stop();state[key]=Number($(id).value);update(key==='w'||key==='d');});$(id).addEventListener('change',save);}
+$('gb-play').disabled=false;$('gb-uniform').disabled=false;
+$('gb-play').addEventListener('click',()=>{if(timer){stop();return;}if(state.w===0)state.w=U;$('gb-play').textContent='暂停';update(true);function step(){if(!root.isConnected||state.w===0){stop();return;}state.w--;update(true);save();timer=setTimeout(step,650);}timer=setTimeout(step,650);});
+$('gb-uniform').addEventListener('click',()=>{stop();state.w=U;update(true);save();});
+$('gb-critical-case').addEventListener('change',critical);
+function at(event){const rect=$('gb-canvas').getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top,z=slice(state),i=Math.max(0,Math.min(z.count-1,Math.round((x-48)/(rect.width-63)*(z.count-1))));return {...z.geometry(i),r:nearest(data.rates,2+(380-47-y)/(380-27-47)*26)};}
+$('gb-canvas').addEventListener('pointermove',event=>{const p=at(event),v=metric(p.w,p.d,p.r,state.metric);$('gb-hover').textContent=`D=${data.widths[p.w]}，d=${data.distances[p.d]} miles，λ=${data.rates[p.r]}/h；${v===null?'未给出有限稳态比较':(state.metric?'额外收益':'partition 收益')+' '+fmt(v,2)+' min/人'}（点击选中）`;});
+$('gb-canvas').addEventListener('click',event=>{const p=at(event);state.w=p.w;state.d=p.d;state.r=p.r;update();save();});
+window.addEventListener('openai:set_globals',event=>{const v=restore(event.detail?.globals?.widgetState);if(v&&JSON.stringify(v)!==JSON.stringify(state)){state=v;update();}});
+let sizeFrame;const ro=new ResizeObserver(()=>{cancelAnimationFrame(sizeFrame);sizeFrame=requestAnimationFrame(()=>{if(root.isConnected){update();critical();}else ro.disconnect();});});ro.observe(root);
+$('gb-loading').remove();update();critical();
+}catch(error){$('gb-loading').textContent='图表未能载入：'+error.message;$('gb-loading').setAttribute('role','alert');}
+})();
+</script>
+</div>
