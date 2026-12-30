@@ -13,7 +13,7 @@
 ### Task 1: Prepare Target Directories
 
 **Files:**
-- Create directories under `/Users/miaoyidi/Desktop/partition/overleaf/spatio-temporal-batching`
+- Create directories under `<manuscript-root>`
 
 - [ ] **Step 1: Create target directories**
 
@@ -164,7 +164,7 @@ Expected: commands exit `0`.
 ### Task 5: Add Root README
 
 **Files:**
-- Create: `/Users/miaoyidi/Desktop/partition/overleaf/spatio-temporal-batching/README.md`
+- Create: `<manuscript-root>/README.md`
 
 - [ ] **Step 1: Create README**
 

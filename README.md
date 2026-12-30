@@ -2,6 +2,12 @@
 
 This project implements optimization algorithms for partitioning a geographic area into contiguous transit service districts, with simultaneous depot location optimization under demand uncertainty. The primary application is the Pittsburgh Heritage Community Transit (HCT) service.
 
+## Start here
+
+- [Experiment guide](docs/experiments.md) for fleet sizing, simulation, arrival rates, maps and comparative studies.
+- [Rural last-mile studies](research/rural/README.md) for demand geography, dispatch, backbone tours and road-network ambiguity. Run `python research/rural/verify.py` for the offline checks.
+- [Service design and evaluation](lib/baselines/base.py) for the shared data structures and simulation interface.
+
 ## Problem
 
 Given a geographic service area, partition it into *K* contiguous districts and select a depot location to minimize total operational cost:
@@ -17,6 +23,8 @@ Demand is modeled as uncertain, handled via **Distributionally Robust Optimizati
 
 ```
 ├── lib/                        # Core algorithm library
+│   ├── baselines/              # Service design and shared evaluation
+│   ├── campaign/               # Comparative experiments and analysis
 │   ├── algorithm.py            # LBBD, random search, local search
 │   ├── data.py                 # Geographic data (GeoData, RouteData)
 │   ├── evaluate.py             # Cost evaluation
@@ -44,6 +52,8 @@ Demand is modeled as uncertain, handled via **Distributionally Robust Optimizati
 │       ├── compute_real_odd.py # Compute ODD features per block group
 │       └── check_available_blocks.py
 │
+├── docs/                       # Methodology and experiment guide
+├── research/rural/             # Standalone studies and offline validation
 ├── tests/
 │   ├── test_lbbd.py            # LBBD algorithm test (4×4 grid)
 │   └── test_rs_heuristic.py    # Random search heuristic test
@@ -58,7 +68,7 @@ Demand is modeled as uncertain, handled via **Distributionally Robust Optimizati
 │   ├── BHH_estimation.ipynb    # Wait time valuation (β = 0.7120)
 │   └── ODD_features_retrieval.ipynb
 │
-├── data/                       # Raw input data (not tracked by git)
+├── data/                       # City configurations and local data inputs
 │   ├── 2023_shape_files/       # Census block group shapefiles (PA)
 │   ├── 2023_target_blockgroup_population/
 │   ├── 2023_target_tract_commuting/

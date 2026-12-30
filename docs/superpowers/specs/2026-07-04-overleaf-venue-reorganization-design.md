@@ -2,7 +2,7 @@
 
 ## Goal
 
-Reorganize `/Users/miaoyidi/Desktop/partition/overleaf/spatio-temporal-batching` so the active paper remains easy to compile in Overleaf, venue-specific variants are easy to find, and old drafts, notes, presentations, and supporting materials are preserved without deletion.
+Reorganize `<manuscript-root>` so the active paper remains easy to compile in Overleaf, venue-specific variants are easy to find, and old drafts, notes, presentations, and supporting materials are preserved without deletion.
 
 ## Constraints
 
