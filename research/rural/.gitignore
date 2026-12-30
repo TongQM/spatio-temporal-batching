@@ -1,0 +1,31 @@
+# Recreate intermediate and final artifacts from each study's scripts.
+*.npz
+*.npy
+*.json
+*.jsonl
+*.geojson
+*.log
+*.gz
+*.parquet
+*.html
+*.svg
+*.jpg
+*.webp
+*.tif
+*.h5
+*.db
+*.pickle
+*.pkl
+*.bin
+*.duckdb
+raw/
+tables/
+.cache/
+# Curated offline fixtures only.
+!backbone/matrices.json
+!experiments/network-ca/panels.json
+!experiments/general-road-cut-validation/[A-E].npz
+!experiments/general-road-cut-validation/union-[A-E].npz
+!ride-models/average-ride/inputs/[A-E].npz
+!ride-models/average-ride/inputs/controlled.npz
+!*.template.html

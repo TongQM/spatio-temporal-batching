@@ -1,0 +1,39 @@
+# The geographic cut lower bound on five rural road networks
+
+The main outputs are results.csv (miles and percentages), networks.csv (input coverage and cut counts), decomposition.csv (independent diagnostic), and sensitivity.csv (one-way sensitivity). Each estimate concerns expected mileage of a shortest closed tour from a fixed depot with independent draws on roads. No actual passenger records were available. This is a numerical validation on selected networks, with no claim of a general accuracy guarantee.
+
+## Reproduce offline
+
+Use Python 3.10+, numpy, scipy, pandas and numba for the experiments. Original numerical environment: numpy 1.24.3, scipy 1.11.1, Python 3.10. The brief also uses reportlab. The supplied graphs include all inputs for the steps below. Keep the network, solver and results for a given run together, since optimal weights can be nonunique.
+
+    python reference.py
+    python runfit.py ABCDE 0 highs
+    python runfit.py ABCDE 6 highs-ipm
+    python refit.py ABCDE 6 ipm
+    python sensitivity.py
+    python decompose.py
+    python verify.py
+    python summarize.py
+    python report.py
+
+The archive contains the compressed graphs. The steps above generate the LP libraries, weights and result tables. Run the scripts in order. To regenerate all cuts after changing the generator, call cuts.generate(letter,extra) for each letter and extra in (0,6) before runfit.py. Recomputing the entire experiment uses several minutes and up to about 1 GB of temporary memory per process. Report.py contains narrative for this particular experiment, including several rounded results, and requires revision if changing the design. The optional file prepare.py is for rebuilding the supplied graphs from prior project data with geopandas, shapely 2, pyproj and the project's rural-road-connectivity source folder. It is unnecessary for reproducing the numerical study. Use prepare.py for the primary network and prepare.py --undirected A B C D E for the sensitivity networks.
+
+## Inputs and definitions
+
+A through E correspond to Woodward OK, Montgomery MO, Sanilac MI, Tillamook OR and Esmeralda NV. Each NPZ stores a compressed undirected metric graph. The first vertex is the illustrative hub used in the earlier project. Chain lengths are sums of geodesic OSM segment lengths in miles. Retain the depot component of the padded extract. Use only two-way links in the main graph. For union-A through union-E, allow both directions on every retained link, including one-way links. Graph boundaries and legal traffic restrictions can affect distances. Neither construction is a navigation product. The alternative rebuilds the distribution and library too.
+
+Degree-two vertices on chains are suppressed for distance computations, preserving parallel arcs, loops and intervals. Source segments with midpoints in the Census county outline are eligible. Split chains at changes in eligibility. Routing uses the full padded component. A site assigned to the nearest eligible segment within 500 m contributes one unit to its chain. Sample a continuous uniform position by length conditional on the chain. A chain can be long. This smooths observed spatial detail. Sites are address or building points rather than observed requests. Uniform means constant density per eligible road mile. Side 1 and Side 2 condition the site law on chains south and north of a weighted median of chain centers. No district connectivity condition is imposed. These are tests of reweighting, not optimized partitions.
+
+## Numerical methods
+
+Fixed b in 2, 4, 6, 8. The reference is the mean over 65,536 independently drawn iid batches per scenario, with exact Held–Karp routes. A b=1 diagnostic uses the exact expected radial distance. Shortest paths allow direct travel on the same chain or either endpoint, including loops. As a variance reduction, subtract twice the farthest depot distance on every batch and add back its exact expectation, using the CDF of the distance along each chain. Its two linear branches are integrated exactly. Standard errors refer to the residual with a fixed coefficient of one. The pointwise 95% normal intervals in the brief and CSV propagate only sampling uncertainty. The raw mean and SE are retained. Independent verification subdivides the actual sampled edges at the stop coordinates, reruns shortest paths and enumerates all visit orders on 120 batches. A second check uses five-node Gauss–Legendre integration for each cut objective.
+
+For a hit probability p the lower bound is 2 sum omega [1-(1-p)^b]. Each vertex cut sweeps continuously across its boundary roads. On a crossing edge include a fraction t or 1-t from the inner end. Orientations greedily balance the site-weighted boundary masses and are frozen before any LP. The cut mass then has the form (1-t)a+tc. Its expected hit probability integrated over the sweep equals 1 - sum_{j=0..b}(1-a)^j(1-c)^(b-j)/(b+1). The sparse packing LP assigns nonnegative weights to maximize the summed bound subject to the total cut weight crossing each elementary edge being no greater than its length. A subinterval of length z along a crossing edge is separated for z divided by edge length of the sweep, which proves the distance inequality. Summing along a closed tour gives at least two crossings for every hit. No simulated routes enter the LP. The fixed weights maximize this bound at countywide site demand and b=4, independently in each county.
+
+Split chains at interior maxima of distance to the depot. The base cut library uses components swept from large to small depot distance, single vertices and coordinate sweeps along both axes. The expanded library adds six road landmarks, selected by farthest-first sampling, with distance and distance-minus-depot-distance sweeps. Coordinate and landmark cuts are thinned by boundary size and stride as specified in cuts.py. Each side is oriented away from the depot. Cut sets may overlap. The arrays *-cuts6.npz contain edge incidence (CSC), length budgets, endpoint masses and cut origins. Refits hold this full library and sweep orientations fixed. In results.csv, base uses the smaller library, fixed uses the expanded library, and refit reoptimizes the latter at the indicated scenario. Blank refit cells were not run. Positive percentages mean underestimation. All five-county means are unweighted averages of county percentages.
+
+decompose.py independently samples 16,384 batches per county at each b in 2, 4, 8 under the site law. It reconstructs the LP cuts by parity on a spanning tree and verifies all edge boundaries and endpoint masses. For a chosen optimal stop order it integrates the cut distance of the legs and the weighted hit cost over the continuous sweep. The two samplewise gaps are metric loss (tour minus summed cut distances) and recrossing loss (summed cut distances minus twice the hit weights). Both are nonnegative, and recrossing loss is exactly zero for b=2. Different optimal orders can change the attribution. The two pieces from this separate sample sum to its own gap.
+
+## Data provenance
+
+Road data © OpenStreetMap contributors (ODbL), https://www.openstreetmap.org/copyright . The project OSM extracts, retrieved through Overpass, carry their original timestamps in networks.csv. Overture Maps buildings (ODbL) include Microsoft and OpenStreetMap contributions, https://docs.overturemaps.org/guides/buildings/ . Other sources are the USDOT National Address Database and U.S. Census 2020 cartographic county boundaries. The included derived road and building databases are made available under ODbL 1.0, https://opendatacommons.org/licenses/odbl/1-0/ . For extraction details see the [road](../network-ca/road-sources.md) and [site](../network-ca/address-sources.md) provenance notes, whose paths refer to the original project.
