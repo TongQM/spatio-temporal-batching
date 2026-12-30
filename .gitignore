@@ -40,3 +40,14 @@ __pycache__/
 # Third-party reference code (kept locally, not part of this repo)
 zhang2023code/
 .codex/
+
+# Local backups, credentials and runtime files
+*.bak
+*.log
+.env
+.env.*
+!.env.example
+*.lic
+.pytest_cache/
+*.nbc
+*.nbi
