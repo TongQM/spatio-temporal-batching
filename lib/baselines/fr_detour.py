@@ -2223,6 +2223,8 @@ class FRDetour(BaselineMethod):
         alpha_time: float = 0.5,
         max_cg_iters: int = 30,
         load_factor_kappa: float = 0.25,
+        load_factor_low: float | None = None,
+        load_factor_high: float | None = None,
         walk_time_weight: float = 5.0,
         solve_mode: str = "dd_relaxed",
         coverage_penalty_factor: float = 1.0,
@@ -2243,6 +2245,15 @@ class FRDetour(BaselineMethod):
         self.alpha_time = alpha_time
         self.max_cg_iters = max_cg_iters
         self.load_factor_kappa = float(load_factor_kappa)
+        # Load-factor bounds as fractions of capacity.  The paper's symmetric
+        # band is (1 - kappa, 1 + kappa).  ADAPTED (2026-10-01): the low-demand
+        # sweep may drop the lower bound (0) and cap trips at the seats (1.0);
+        # a minimum load of 9 riders per 12-seat trip forces the longest
+        # headway on the grid whenever demand is thin.
+        self.load_factor_low = (1.0 - self.load_factor_kappa if load_factor_low is None
+                                else float(load_factor_low))
+        self.load_factor_high = (1.0 + self.load_factor_kappa if load_factor_high is None
+                                 else float(load_factor_high))
         self.walk_time_weight = float(walk_time_weight)
         self.solve_mode = str(solve_mode)
         self.coverage_penalty_factor = float(coverage_penalty_factor)
@@ -2543,11 +2554,11 @@ class FRDetour(BaselineMethod):
                         )
                         master.addConstr(
                             assigned_pax + slack_low_v[(s, line.idx, ti)]
-                            >= (1.0 - kappa) * self.capacity * x_v[(line.idx, ti)],
+                            >= self.load_factor_low * self.capacity * x_v[(line.idx, ti)],
                             name=f"load_lo_{s}_{line.idx}_{ti}")
                         master.addConstr(
                             assigned_pax - slack_high_v[(s, line.idx, ti)]
-                            <= (1.0 + kappa) * self.capacity * x_v[(line.idx, ti)],
+                            <= self.load_factor_high * self.capacity * x_v[(line.idx, ti)],
                             name=f"load_hi_{s}_{line.idx}_{ti}")
 
             # θ active only when trip operates

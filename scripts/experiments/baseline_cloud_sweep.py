@@ -626,6 +626,15 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--joint_k_grid", type=int, nargs="+", default=[2, 3, 4, 5, 6],
+        help=(
+            "District counts searched by Joint-DRO in the regime view. The "
+            "Carlsson arms search 2..12; on large rural footprints 2..6 can leave "
+            "Joint-DRO with no design whose vehicle returns in time. Pass "
+            "'2 3 4 5 6 7 8 9 10 11 12' for the same grid as Carlsson."
+        ),
+    )
+    parser.add_argument(
         "--sp_t_grid", type=float, nargs="+",
         default=[0.1, 0.2, 0.3, 0.5, 0.8, 1.0],
         help=(
@@ -1856,7 +1865,7 @@ def _build_regime_specs(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
             "varying_note": regime_note + f" (K swept, epsilon={args.epsilon}; best K by aggregate cost)",
             "settings": list(shared_settings),
             "make_method": lambda s: _PartitionKSweep(
-                JointDRO, k_grid=[2, 3, 4, 5, 6],
+                JointDRO, k_grid=list(args.joint_k_grid),
                 epsilon=float(args.epsilon),
                 max_iters=args.rs_iters,
                 screen_capacity=args.vehicle_capacity, screen_eps=args.capacity_eps,

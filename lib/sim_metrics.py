@@ -55,11 +55,16 @@ class UserOutcome:
     # mechanism that makes the vehicle return either.  Splitting the wait says
     # which of the two is costing the rider.
     vehicle_delay_h: List[float] = field(default_factory=list)
+    # The demand scenario (test day) each user arrived in, -1 when the caller
+    # did not say.  Worst-user statistics are per day, so the pooled lists
+    # alone cannot give them.
+    scenario: List[int] = field(default_factory=list)
     # Populated only when a simulator is asked for per_district output.
     by_district: Optional[Dict[int, "UserOutcome"]] = None
 
     def add(self, wait: float, invehicle: float, walk: float = 0.0,
-            vehicle_delay: float = 0.0) -> None:
+            vehicle_delay: float = 0.0, scenario: int = -1) -> None:
+        self.scenario.append(int(scenario))
         self.wait_h.append(float(wait))
         self.invehicle_h.append(float(invehicle))
         self.walk_h.append(float(walk))
@@ -236,10 +241,10 @@ def simulate_batched(
                 for k, idx in enumerate(order):
                     w = max(depart - arrivals[idx], 0.0)
                     iv = cumulative[k] / speed_kmh
-                    users.add(wait=w, invehicle=iv, vehicle_delay=delay)
+                    users.add(wait=w, invehicle=iv, vehicle_delay=delay, scenario=s)
                     if per_district:
                         users.by_district[d].add(wait=w, invehicle=iv,
-                                                 vehicle_delay=delay)
+                                                 vehicle_delay=delay, scenario=s)
                 if per_district:
                     prov.km_by_district[d] += total_km
         prov.add(km_this_scenario)
@@ -333,12 +338,12 @@ def simulate_count_batched(
                 for k, idx in enumerate(tour_order):
                     users.add(wait=max(depart - arrivals[idx], 0.0),
                               invehicle=cumulative[k] / speed_kmh,
-                              vehicle_delay=delay)
+                              vehicle_delay=delay, scenario=s)
                     if per_district:
                         users.by_district[d].add(
                             wait=max(depart - arrivals[idx], 0.0),
                             invehicle=cumulative[k] / speed_kmh,
-                            vehicle_delay=delay)
+                            vehicle_delay=delay, scenario=s)
                 prov.dispatches_by_district[d] += 1
                 prov.busy_h_by_district[d] += hours
                 if per_district:

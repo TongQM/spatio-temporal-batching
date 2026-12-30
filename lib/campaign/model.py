@@ -116,11 +116,46 @@ def feasibility_matrix(mom: Moments, P: Params, c=None) -> np.ndarray:
 
 
 def fleet_curve(mom: Moments, P: Params, c=None) -> np.ndarray:
-    """Minimum fleet per headway; np.inf where no V <= vmax is feasible."""
-    F = feasibility_matrix(mom, P, c)
-    any_ok = F.any(axis=1)
-    first = np.argmax(F, axis=1) + 1
-    return np.where(any_ok, first.astype(float), np.inf)
+    """Minimum fleet per headway; np.inf where no V <= vmax is feasible.
+
+    Feasibility is monotone in V: the return slack, hence q_bar and
+    lambda_bar(q_bar), grow with V, and the seat filter does not involve V.  A
+    bisection over 1..vmax therefore returns the first feasible V of
+    feasibility_matrix with about log2(vmax) lambda_bar evaluations per headway
+    instead of vmax, which matters on maps with hundreds of blocks.
+    """
+    c = P.menu_h if c is None else np.asarray(c, dtype=float)
+    denom = P.Lambda * mom.mass
+    if denom <= 0 or mom.sqrt_int <= 0:
+        F = feasibility_matrix(mom, P, c)          # corner cases: the full scan
+        any_ok = F.any(axis=1)
+        first = np.argmax(F, axis=1) + 1
+        return np.where(any_ok, first.astype(float), np.inf)
+    cond = mom.sqrt_int / np.sqrt(mom.mass)
+    lam_cap = float(lambda_bar(np.array([float(P.Q)]), P.eps)[0])
+    load = denom * c
+    tol = 1e-12
+    cap_ok = load <= lam_cap * (1 + tol)
+
+    def ok(V):
+        slack = P.speed * c * V - mom.K
+        pos = slack > 0
+        qbar = np.where(pos, (np.where(pos, slack, 0.0) / (P.beta * cond)) ** 2, -1.0)
+        lam_ret = np.where(pos, lambda_bar(np.where(pos, qbar, 0.0), P.eps), 0.0)
+        return pos & cap_ok & (load <= lam_ret * (1 + tol))
+
+    top = ok(np.full(c.size, float(P.vmax)))
+    lo = np.ones(c.size)
+    hi = np.full(c.size, float(P.vmax))
+    while True:
+        active = top & (lo < hi)
+        if not active.any():
+            break
+        mid = np.floor((lo + hi) / 2.0)
+        okm = ok(mid)
+        hi = np.where(active & okm, mid, hi)
+        lo = np.where(active & ~okm, mid + 1.0, lo)
+    return np.where(top, hi, np.inf)
 
 
 @dataclass

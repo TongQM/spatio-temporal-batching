@@ -65,6 +65,21 @@ class FleetCurveTests(unittest.TestCase):
                 expect = V if (V > 0 and cap_ok) else np.inf
                 self.assertEqual(vv, expect, msg=f"c={c} mom={mom}")
 
+    def test_bisection_matches_full_scan(self):
+        """fleet_curve bisects over V; the first feasible V of the full matrix must agree."""
+        from lib.campaign.model import feasibility_matrix
+        rng = np.random.default_rng(7)
+        for Lam in (2.0, 20.0, 100.0, 400.0):
+            for vmax in (12, 200):
+                P = Params(Lambda=Lam, wr=28.7, ell=79.3, fleet_cap=10 ** 4, vmax=vmax)
+                for _ in range(80):
+                    mom = Moments(mass=float(rng.choice([rng.uniform(0, 1), rng.uniform(0, 0.01), 0.0])),
+                                  sqrt_int=float(rng.choice([rng.uniform(0, 3), rng.uniform(0, 0.05), 0.0])),
+                                  K=float(rng.choice([rng.uniform(0, 30), 0.0])), F=0.0)
+                    F = feasibility_matrix(mom, P)
+                    full = np.where(F.any(axis=1), (np.argmax(F, axis=1) + 1).astype(float), np.inf)
+                    np.testing.assert_array_equal(fleet_curve(mom, P), full, err_msg=f"{mom} {P}")
+
     def test_capacity_filters_rather_than_clips(self):
         mom = Moments(mass=0.5, sqrt_int=0.7, K=2.0, F=0.0)
         P = Params(Lambda=100.0, wr=1.0)

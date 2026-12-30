@@ -72,10 +72,13 @@ class OneVehiclePerDistrictTests(unittest.TestCase):
         self.assertGreater(one.avg_wait_time, free.avg_wait_time)
         self.assertLess(one.raw_fleet_size, free.raw_fleet_size)
 
-    def test_without_the_option_nothing_changes(self):
+    def test_without_the_option_the_designs_fleet_runs(self):
+        """No fleet is resized after optimization (2026-10-01): without the option
+        the design's own fleet runs, and whether it keeps up is reported, not repaired."""
         geo, prob, J, d, L = _instance(T=0.5)
         r = _sim(d, geo, prob, J, L)
-        self.assertIsNone(r.fleet_requirement_met)
+        self.assertEqual(r.raw_fleet_size, r.model_raw_fleet_size)
+        self.assertIsInstance(r.fleet_requirement_met, bool)
 
     def test_it_requires_the_queueing_evaluator(self):
         """Return time can only be checked against realised tours."""

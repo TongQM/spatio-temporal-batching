@@ -170,6 +170,11 @@ class EvaluationResult:
     # provider cost, mean user time and the 90th percentile of user time, so a
     # district's cost can be rebuilt under either user convention.
     district_costs: Optional[Dict[str, Dict[str, float]]] = None
+    # Every rider of the queueing simulation: arrays "scenario", "wait_h" and
+    # "invehicle_h", one entry per rider.  Means hide the worst-off rider, and
+    # the worst rider of a day needs the day.  A declared field for the same
+    # reason as selected_design; excluded from to_dict.
+    rider_records: Optional[Dict[str, np.ndarray]] = None
 
     def to_dict(self) -> dict:
         return {
@@ -632,6 +637,11 @@ def simulate_design(
     # to each district, so it is evaluated with 1 here.  Requires queueing,
     # since whether that fleet keeps up can only be read off realised tours.
     vehicles_per_district: Optional[int] = None,
+    # The design's own fleet, district by district (root id -> vehicles).  A
+    # design that chose its fleet -- the manuscript model sizes V_i with its
+    # chance constraints -- is evaluated with exactly that fleet.  Requires
+    # queueing, like vehicles_per_district.
+    fleet_by_root: Optional[Dict[str, int]] = None,
 ) -> EvaluationResult:
     """
     Continuous-space Monte Carlo evaluation.
@@ -651,6 +661,10 @@ def simulate_design(
         raise ValueError(
             "vehicles_per_district needs queueing=True: whether a fixed fleet "
             "keeps up can only be checked against realised tours")
+    if fleet_by_root is not None and not queueing:
+        raise ValueError("fleet_by_root needs queueing=True")
+    if fleet_by_root is not None and vehicles_per_district is not None:
+        raise ValueError("give either fleet_by_root or vehicles_per_district, not both")
     _batch_design = dict(getattr(design, "dispatch_batch_sizes", None) or {})
     if _batch_design and not queueing:
         raise ValueError(
@@ -942,6 +956,14 @@ def simulate_design(
         # ------------------------------------------------------------------
         model_fleet_by_district = list(fleet_by_district)
         model_raw_fleet = int(sum(model_fleet_by_district))
+        # 2026-10-01: the evaluated fleet is the design's fleet, never a fleet
+        # re-sized from the evaluation's own tours.  Re-sizing after
+        # optimisation made reported costs the product of a repair rather than
+        # of any optimisation.  The tours' 1 - eps requirement is still
+        # computed, but only as a diagnostic: it says whether the fleet that
+        # runs keeps up.  When it does not, simulate_batched below holds the
+        # dispatch until a vehicle returns and users queue.
+        need_by_district = [None] * n_districts
         if not _batch_design:
             _tours = district_tour_hours(
                 _scen, depot_pos, block_district, [float(t) for t in T_dist],
@@ -952,23 +974,18 @@ def simulate_design(
                     continue
                 _V, _ = fleet_from_tour_sample(_tours[_d], float(T_dist[_d]),
                                                eps=float(chance_eps))
-                fleet_by_district[_d] = int(_V)
-        # A service with a FIXED fleet per district runs that fleet, whatever
-        # its tours need, and pays for exactly that many vehicles.  What the
-        # tours needed is kept only to say whether the fixed fleet keeps up:
-        # it does when no district needed more, at the same 1 - eps standard
-        # the realised-tour sizing above uses.  When it does not, the shortfall
-        # is not hidden -- simulate_batched below runs the fixed fleet, so the
-        # dispatch waits for the vehicle to return and users queue.
-        fleet_requirement_met = None
-        if vehicles_per_district is not None:
+                need_by_district[_d] = int(_V)
+        if fleet_by_root is not None:
+            fleet_by_district = [int(fleet_by_root[block_ids[roots[_d]]])
+                                 for _d in range(n_districts)]
+        elif vehicles_per_district is not None:
             _fixed = int(vehicles_per_district)
-            fleet_requirement_met = all(
-                int(fleet_by_district[_d]) <= _fixed
-                for _d in range(n_districts) if T_dist[_d] > 0)
             fleet_by_district = [
                 _fixed if T_dist[_d] > 0 else int(fleet_by_district[_d])
                 for _d in range(n_districts)]
+        fleet_requirement_met = all(
+            need_by_district[_d] is None or need_by_district[_d] <= int(fleet_by_district[_d])
+            for _d in range(n_districts) if T_dist[_d] > 0)
         raw_fleet_size = int(sum(fleet_by_district))
         # Write the per-district fleet back onto the design.  evaluate_design
         # fills this in, simulate_design never did, and the sweep runs the
@@ -1029,6 +1046,8 @@ def simulate_design(
                 "in_district_cost": _km_rate / max(discount, 1e-12),
                 "odd_cost": float(F_dist[_d] / T_dist[_d]) if T_dist[_d] > 0 else 0.0,
                 "fleet": int(fleet_by_district[_d]),
+                # Diagnostic only: vehicles the realised tours needed at 1 - eps.
+                "fleet_needed_tours": need_by_district[_d],
                 "provider_cost": (_km_rate / max(discount, 1e-12)
                                   + (float(F_dist[_d] / T_dist[_d])
                                      if T_dist[_d] > 0 else 0.0)
@@ -1137,6 +1156,10 @@ def simulate_design(
         model_raw_fleet_size=(model_raw_fleet if queueing else None),
         fleet_requirement_met=(fleet_requirement_met if queueing else None),
         district_costs=(district_costs if queueing else None),
+        rider_records=({"scenario": np.asarray(queue_user.scenario, dtype=np.int64),
+                        "wait_h": np.asarray(queue_user.wait_h),
+                        "invehicle_h": np.asarray(queue_user.invehicle_h)}
+                       if queue_user is not None and len(queue_user) > 0 else None),
     )
 
 
